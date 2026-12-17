@@ -1,0 +1,9 @@
+[package]
+name = "devlease"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/ExaDev/devlease"
+description = "Linux /dev/* Capability & Remote Accelerator Engine for Fabric"
+
+[dependencies]
