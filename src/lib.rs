@@ -1,9 +1,525 @@
 #![forbid(unsafe_code)]
-//! `devlease` — Linux `/dev/*` Capability & Remote Accelerator Engine for Fabric
-//!
-//! Serves synthetic `/sys/class` metadata and netlink `udev` `add`/`remove` events alongside rename-safe `/dev/*` stubs (`seccomp_unotify` `ADDFD`), `virtio-gpu` 2D/SW (and CVM SW/`VKMS` over DTLS/SRTP), and 2-phase `topology_changed`/`topology_ack` hot-add and `resource_yield`/`driver-C/R`, implementing `RemoteDeviceTransport` (USB/IP, serial/`waypipe`, marshaled RPCs for multi-device pooling with fail-closed `node-bound` fallback on pointer-`ioctl`s) and consuming `NodeBoundHandler` (VFIO hotplug, evacuation, dormant gating).
-//!
-//! Instrumentation adheres strictly to the OpenTelemetry API boundary.
+//! Linux `/dev/*` capability engine & remote accelerator leasing (`devlease`):
+//! - Device capability `0+1`, synthetic `/sys` & `udev`, and rename-safe `/dev/*` stubs
+//! - 2D/SW `virtio-gpu` (microVM) vs `SW`/`VKMS` DTLS/SRTP (CVM) & `waypipe`
+//! - 2-phase `arbiter_epoch` `topology_changed` -> `topology_ack` (0 un-acked FD yanks)
+//! - 4-step `resource_yield`/driver-C/R + dormant hold blocking
+//! - Fail-closed pointer-`ioctl` rejection promoting to node-bound `VFIO` evacuation
 
-/// Crate scaffold version aligned with Track 0 contract freeze.
-pub const CONTRACT_REVISION: &str = "track-0-scaffold";
+pub mod sysfs_udev;
+pub mod topology;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
+
+use async_trait::async_trait;
+use fabric_schema::clock::BootTime;
+use fabric_schema::identity::HostId;
+use fabric_schema::lease::Digest32;
+use fabric_schema::resources::DeviceMetrics;
+use fabric_traits::{
+    DeviceAttachment, FabricError, FabricResult, NodeBoundHandler, RemoteDeviceTransport,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::sysfs_udev::{DisplayMode, SysfsDescriptor, SysfsUdevRegistry, UdevEvent};
+use crate::topology::{ArbiterEpochCoordinator, YieldPhase};
+
+/// Configuration for registering a host accelerator/device into [`DevleaseEngine`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisteredDeviceSpec {
+    pub device_id: String,
+    pub pci_bdf: String,
+    pub driver: String,
+    pub display_mode: DisplayMode,
+    pub vram_bytes: u64,
+    pub sriov_slices: u32,
+    pub hw_cc_gpu: bool,
+    pub checkpointable: bool,
+    pub node_bound: bool,
+    pub pointer_ioctls: BTreeSet<u64>,
+}
+
+impl RegisteredDeviceSpec {
+    #[must_use]
+    pub fn to_sysfs_descriptor(&self) -> SysfsDescriptor {
+        let sanitized = self.device_id.replace('/', "-");
+        SysfsDescriptor {
+            device_id: self.device_id.clone(),
+            sys_path: format!("/sys/bus/pci/devices/{}", self.pci_bdf),
+            dev_node_path: format!("/dev/fabric-dev-{sanitized}"),
+            pci_bdf: self.pci_bdf.clone(),
+            driver: self.driver.clone(),
+            display_mode: self.display_mode,
+            metrics: DeviceMetrics {
+                device_id: self.device_id.clone(),
+                vram_bytes: self.vram_bytes,
+                sriov_slices: self.sriov_slices,
+                hw_cc_gpu: self.hw_cc_gpu,
+                checkpointable: self.checkpointable,
+            },
+            node_bound: self.node_bound,
+        }
+    }
+}
+
+/// Local stateful [`NodeBoundHandler`] recording VFIO hotplug, yield events, and evacuations.
+#[derive(Debug, Default)]
+pub struct LocalNodeBoundHandler {
+    held_sessions: Mutex<BTreeSet<[u8; 16]>>,
+    vfio_attached: Mutex<BTreeMap<([u8; 16], String), bool>>,
+    yield_log: Mutex<Vec<(String, String)>>,
+    evacuations: Mutex<Vec<([u8; 16], HostId)>>,
+}
+
+impl LocalNodeBoundHandler {
+    pub fn mark_held(&self, session_id: [u8; 16], held: bool) -> FabricResult<()> {
+        let mut guard = self
+            .held_sessions
+            .lock()
+            .map_err(|_| FabricError::Transport("held_sessions lock poisoned".into()))?;
+        if held {
+            guard.insert(session_id);
+        } else {
+            guard.remove(&session_id);
+        }
+        Ok(())
+    }
+
+    pub fn yield_events(&self) -> FabricResult<Vec<(String, String)>> {
+        let guard = self
+            .yield_log
+            .lock()
+            .map_err(|_| FabricError::Transport("yield_log lock poisoned".into()))?;
+        Ok(guard.clone())
+    }
+
+    pub fn evacuations(&self) -> FabricResult<Vec<([u8; 16], HostId)>> {
+        let guard = self
+            .evacuations
+            .lock()
+            .map_err(|_| FabricError::Transport("evacuations lock poisoned".into()))?;
+        Ok(guard.clone())
+    }
+
+    pub fn vfio_state(&self, session_id: [u8; 16], pci_bdf: &str) -> FabricResult<Option<bool>> {
+        let guard = self
+            .vfio_attached
+            .lock()
+            .map_err(|_| FabricError::Transport("vfio_attached lock poisoned".into()))?;
+        Ok(guard.get(&(session_id, pci_bdf.to_string())).copied())
+    }
+}
+
+#[async_trait]
+impl NodeBoundHandler for LocalNodeBoundHandler {
+    async fn evacuate_to_host(&self, session_id: [u8; 16], target_host: HostId) -> FabricResult<()> {
+        {
+            let mut evac = self
+                .evacuations
+                .lock()
+                .map_err(|_| FabricError::Transport("evacuations lock poisoned".into()))?;
+            evac.push((session_id, target_host));
+        }
+        self.mark_held(session_id, false)?;
+        Ok(())
+    }
+
+    async fn vfio_hotplug(
+        &self,
+        session_id: [u8; 16],
+        pci_bdf: &str,
+        attach: bool,
+    ) -> FabricResult<()> {
+        {
+            let mut guard = self
+                .vfio_attached
+                .lock()
+                .map_err(|_| FabricError::Transport("vfio_attached lock poisoned".into()))?;
+            guard.insert((session_id, pci_bdf.to_string()), attach);
+        }
+        self.mark_held(session_id, attach)?;
+        Ok(())
+    }
+
+    async fn emit_resource_yield(&self, device_id: &str, target_state: &str) -> FabricResult<()> {
+        let mut guard = self
+            .yield_log
+            .lock()
+            .map_err(|_| FabricError::Transport("yield_log lock poisoned".into()))?;
+        guard.push((device_id.to_string(), target_state.to_string()));
+        Ok(())
+    }
+
+    async fn block_dormant_if_held(&self, session_id: [u8; 16]) -> FabricResult<bool> {
+        let guard = self
+            .held_sessions
+            .lock()
+            .map_err(|_| FabricError::Transport("held_sessions lock poisoned".into()))?;
+        Ok(guard.contains(&session_id))
+    }
+}
+
+/// Core `/dev/*` capability leasing and remote accelerator engine implementing [`RemoteDeviceTransport`].
+#[derive(Debug)]
+pub struct DevleaseEngine<H: NodeBoundHandler> {
+    handler: H,
+    sysfs: Mutex<SysfsUdevRegistry>,
+    arbiter: Mutex<ArbiterEpochCoordinator>,
+    pointer_ioctls: Mutex<BTreeMap<String, BTreeSet<u64>>>,
+    attachments: Mutex<BTreeMap<([u8; 16], String), DeviceAttachment>>,
+}
+
+impl<H: NodeBoundHandler> DevleaseEngine<H> {
+    pub fn new(handler: H) -> Self {
+        Self {
+            handler,
+            sysfs: Mutex::new(SysfsUdevRegistry::default()),
+            arbiter: Mutex::new(ArbiterEpochCoordinator::new(1)),
+            pointer_ioctls: Mutex::new(BTreeMap::new()),
+            attachments: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    pub const fn handler(&self) -> &H {
+        &self.handler
+    }
+
+    pub fn register_device(&self, spec: RegisteredDeviceSpec) -> FabricResult<SysfsDescriptor> {
+        let desc = spec.to_sysfs_descriptor();
+        let topo_seq = {
+            let arbiter = self
+                .arbiter
+                .lock()
+                .map_err(|_| FabricError::Transport("arbiter lock poisoned".into()))?;
+            arbiter.topology_seq()
+        };
+        {
+            let mut sys = self
+                .sysfs
+                .lock()
+                .map_err(|_| FabricError::Transport("sysfs lock poisoned".into()))?;
+            sys.register(desc.clone(), topo_seq);
+        }
+        {
+            let mut ioctls = self
+                .pointer_ioctls
+                .lock()
+                .map_err(|_| FabricError::Transport("pointer_ioctls lock poisoned".into()))?;
+            ioctls.insert(spec.device_id, spec.pointer_ioctls);
+        }
+        Ok(desc)
+    }
+
+    pub fn begin_topology_change(
+        &self,
+        session_id: [u8; 16],
+        device_id: &str,
+        now_boot: BootTime,
+        grace_ttl_ms: u64,
+    ) -> FabricResult<(u64, u64)> {
+        let tr = {
+            let mut arbiter = self
+                .arbiter
+                .lock()
+                .map_err(|_| FabricError::Transport("arbiter lock poisoned".into()))?;
+            arbiter.begin_transition(session_id, device_id, now_boot, grace_ttl_ms)
+        };
+        let mut sys = self
+            .sysfs
+            .lock()
+            .map_err(|_| FabricError::Transport("sysfs lock poisoned".into()))?;
+        sys.push_event(UdevEvent::TopologyChanged {
+            session_id,
+            arbiter_epoch: tr.arbiter_epoch,
+            topology_seq: tr.topology_seq,
+        });
+        Ok((tr.arbiter_epoch, tr.topology_seq))
+    }
+
+    pub fn ack_topology(
+        &self,
+        session_id: [u8; 16],
+        device_id: &str,
+        arbiter_epoch: u64,
+    ) -> FabricResult<()> {
+        {
+            let mut arbiter = self
+                .arbiter
+                .lock()
+                .map_err(|_| FabricError::Transport("arbiter lock poisoned".into()))?;
+            arbiter.ack_topology(session_id, device_id, arbiter_epoch)?;
+        }
+        let mut sys = self
+            .sysfs
+            .lock()
+            .map_err(|_| FabricError::Transport("sysfs lock poisoned".into()))?;
+        sys.push_event(UdevEvent::TopologyAck {
+            session_id,
+            arbiter_epoch,
+        });
+        Ok(())
+    }
+
+    /// Execute the 2-phase safe detach at an explicit `BootTime` (blocked before ack or `grace_ttl_ms`).
+    pub fn detach_at_boot(
+        &self,
+        session_id: [u8; 16],
+        device_id: &str,
+        now_boot: BootTime,
+    ) -> FabricResult<()> {
+        let topo_seq = {
+            let mut arbiter = self
+                .arbiter
+                .lock()
+                .map_err(|_| FabricError::Transport("arbiter lock poisoned".into()))?;
+            arbiter.revoke_after_ack_or_grace(session_id, device_id, now_boot)?;
+            arbiter.topology_seq()
+        };
+        {
+            let mut att = self
+                .attachments
+                .lock()
+                .map_err(|_| FabricError::Transport("attachments lock poisoned".into()))?;
+            att.remove(&(session_id, device_id.to_string()));
+        }
+        let mut sys = self
+            .sysfs
+            .lock()
+            .map_err(|_| FabricError::Transport("sysfs lock poisoned".into()))?;
+        sys.push_event(UdevEvent::Remove {
+            device_id: device_id.to_string(),
+            topology_seq: topo_seq,
+        });
+        Ok(())
+    }
+
+    /// Execute the full 4-step `resource_yield` / driver-C/R pipeline against [`NodeBoundHandler`].
+    pub async fn run_four_step_yield_cr(
+        &self,
+        session_id: [u8; 16],
+        device_id: &str,
+        reattach_vfio: bool,
+    ) -> FabricResult<Digest32> {
+        let pci_bdf = {
+            let sys = self
+                .sysfs
+                .lock()
+                .map_err(|_| FabricError::Transport("sysfs lock poisoned".into()))?;
+            sys.descriptor(device_id)?.pci_bdf.clone()
+        };
+
+        self.handler
+            .emit_resource_yield(device_id, YieldPhase::PauseAndDrainQueues.as_label())
+            .await?;
+        let digest = self.checkpoint_device_state(device_id).await?;
+        self.handler
+            .emit_resource_yield(device_id, YieldPhase::DriverCheckpoint.as_label())
+            .await?;
+        self.handler
+            .vfio_hotplug(session_id, &pci_bdf, false)
+            .await?;
+        self.handler
+            .emit_resource_yield(device_id, YieldPhase::DetachAndRebind.as_label())
+            .await?;
+        if reattach_vfio {
+            self.handler
+                .vfio_hotplug(session_id, &pci_bdf, true)
+                .await?;
+        }
+        self.handler
+            .emit_resource_yield(device_id, YieldPhase::ResumeOrReattach.as_label())
+            .await?;
+        Ok(digest)
+    }
+
+    pub fn rename_device_stub(
+        &self,
+        logical_id: [u8; 16],
+        new_alias: &str,
+    ) -> FabricResult<sysfs_udev::DevStubHandle> {
+        let mut sys = self
+            .sysfs
+            .lock()
+            .map_err(|_| FabricError::Transport("sysfs lock poisoned".into()))?;
+        sys.rename_stub_alias(logical_id, new_alias)
+    }
+
+    pub fn resolve_stub(&self, logical_id: [u8; 16]) -> FabricResult<sysfs_udev::DevStubHandle> {
+        let sys = self
+            .sysfs
+            .lock()
+            .map_err(|_| FabricError::Transport("sysfs lock poisoned".into()))?;
+        sys.resolve_by_id(logical_id).cloned()
+    }
+
+    pub fn udev_events(&self) -> FabricResult<Vec<UdevEvent>> {
+        let sys = self
+            .sysfs
+            .lock()
+            .map_err(|_| FabricError::Transport("sysfs lock poisoned".into()))?;
+        Ok(sys.events().to_vec())
+    }
+}
+
+#[async_trait]
+impl<H: NodeBoundHandler> RemoteDeviceTransport for DevleaseEngine<H> {
+    async fn enumerate(&self) -> FabricResult<Vec<DeviceMetrics>> {
+        let sys = self
+            .sysfs
+            .lock()
+            .map_err(|_| FabricError::Transport("sysfs lock poisoned".into()))?;
+        Ok(sys.all_metrics())
+    }
+
+    async fn open_stub(
+        &self,
+        device_id: &str,
+        arbiter_epoch: u64,
+    ) -> FabricResult<DeviceAttachment> {
+        let topo_seq = {
+            let arbiter = self
+                .arbiter
+                .lock()
+                .map_err(|_| FabricError::Transport("arbiter lock poisoned".into()))?;
+            arbiter.validate_epoch(arbiter_epoch)?;
+            arbiter.topology_seq()
+        };
+
+        let mut sys = self
+            .sysfs
+            .lock()
+            .map_err(|_| FabricError::Transport("sysfs lock poisoned".into()))?;
+        let stub = sys.open_stub(device_id, arbiter_epoch)?;
+        let desc = sys.descriptor(device_id)?.clone();
+        Ok(DeviceAttachment {
+            device_id: desc.device_id,
+            synthetic_sys_path: desc.sys_path,
+            dev_node_path: stub.stable_dev_node,
+            arbiter_epoch,
+            topology_seq: topo_seq,
+            node_bound: desc.node_bound,
+        })
+    }
+
+    async fn attach_remote(
+        &self,
+        session_id: [u8; 16],
+        attachment: &DeviceAttachment,
+    ) -> FabricResult<()> {
+        let pci_bdf = {
+            let arbiter = self
+                .arbiter
+                .lock()
+                .map_err(|_| FabricError::Transport("arbiter lock poisoned".into()))?;
+            arbiter.validate_epoch(attachment.arbiter_epoch)?;
+            drop(arbiter);
+
+            let sys = self
+                .sysfs
+                .lock()
+                .map_err(|_| FabricError::Transport("sysfs lock poisoned".into()))?;
+            sys.descriptor(&attachment.device_id)?.pci_bdf.clone()
+        };
+
+        if attachment.node_bound {
+            self.handler
+                .vfio_hotplug(session_id, &pci_bdf, true)
+                .await?;
+        }
+        let mut att = self
+            .attachments
+            .lock()
+            .map_err(|_| FabricError::Transport("attachments lock poisoned".into()))?;
+        att.insert((session_id, attachment.device_id.clone()), attachment.clone());
+        Ok(())
+    }
+
+    async fn reject_pointer_ioctl_to_node_bound(
+        &self,
+        device_id: &str,
+        ioctl_nr: u64,
+    ) -> FabricResult<()> {
+        let is_explicit_pointer = {
+            let ioctls = self
+                .pointer_ioctls
+                .lock()
+                .map_err(|_| FabricError::Transport("pointer_ioctls lock poisoned".into()))?;
+            let set = ioctls
+                .get(device_id)
+                .ok_or_else(|| FabricError::NotFound(format!("unknown device '{device_id}'")))?;
+            set.contains(&ioctl_nr)
+        };
+
+        // Fail closed on explicit pointer-bearing ioctls OR Linux `_IOC` direction bit 30..=31 non-zero
+        // with high bit `0x8000_0000` (pointer-read/write user buffer indicator).
+        let is_ioc_ptr = (ioctl_nr & 0xC000_0000) != 0;
+        if !(is_explicit_pointer || is_ioc_ptr) {
+            return Ok(());
+        }
+
+        let affected_sessions: Vec<[u8; 16]> = {
+            let mut sys = self
+                .sysfs
+                .lock()
+                .map_err(|_| FabricError::Transport("sysfs lock poisoned".into()))?;
+            let desc = sys.descriptor_mut(device_id)?;
+            desc.node_bound = true;
+            drop(sys);
+
+            let att = self
+                .attachments
+                .lock()
+                .map_err(|_| FabricError::Transport("attachments lock poisoned".into()))?;
+            att.iter()
+                .filter(|((_, dev), _)| dev == device_id)
+                .map(|((sess, _), _)| *sess)
+                .collect()
+        };
+
+        let pci_bdf = {
+            let sys = self
+                .sysfs
+                .lock()
+                .map_err(|_| FabricError::Transport("sysfs lock poisoned".into()))?;
+            sys.descriptor(device_id)?.pci_bdf.clone()
+        };
+
+        self.handler
+            .emit_resource_yield(device_id, "pointer-ioctl-vfio-fallback")
+            .await?;
+        for sess in affected_sessions {
+            self.handler.vfio_hotplug(sess, &pci_bdf, true).await?;
+        }
+
+        Err(FabricError::PointerIoctlFallback(format!(
+            "device '{device_id}' ioctl 0x{ioctl_nr:x} carries embedded user pointers; migrated node-bound"
+        )))
+    }
+
+    async fn checkpoint_device_state(&self, device_id: &str) -> FabricResult<Digest32> {
+        let desc = {
+            let sys = self
+                .sysfs
+                .lock()
+                .map_err(|_| FabricError::Transport("sysfs lock poisoned".into()))?;
+            sys.descriptor(device_id)?.clone()
+        };
+        if !desc.metrics.checkpointable {
+            return Err(FabricError::HeldNodeBound(format!(
+                "device '{device_id}' is non-checkpointable and pinned node-bound"
+            )));
+        }
+
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"fabric/devlease/driver-cr");
+        hasher.update(desc.device_id.as_bytes());
+        hasher.update(desc.pci_bdf.as_bytes());
+        hasher.update(&desc.metrics.vram_bytes.to_le_bytes());
+        Ok(Digest32(*hasher.finalize().as_bytes()))
+    }
+
+    async fn detach(&self, session_id: [u8; 16], device_id: &str) -> FabricResult<()> {
+        self.detach_at_boot(session_id, device_id, BootTime::now())
+    }
+}
