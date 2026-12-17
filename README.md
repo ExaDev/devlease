@@ -1,10 +1,10 @@
-# `devlease` — Linux /dev/* Capability & Remote Accelerator Engine for Fabric
+# `devlease` — Linux `/dev/*` Capability & Remote Accelerator Engine for Fabric
 
-Standalone pure-Rust component repository for **[Fabric](https://github.com/ExaDev/fabric)** (Workstream **W5**, Section 6; tracked in [`ExaDev/fabric#8`](https://github.com/ExaDev/fabric/issues/8)).
+Public, independently published pure-Rust component repository for **[Fabric](https://github.com/ExaDev/fabric)** (Workstream **W5**, Section 6; tracked in [`ExaDev/fabric#8`](https://github.com/ExaDev/fabric/issues/8)).
 
 ## Scope & Strict Architectural Boundary
 
-- **In Scope:** Serves synthetic /sys/class metadata and netlink udev add/remove events alongside rename-safe /dev/* stubs (seccomp_unotify ADDFD), virtio-gpu 2D/SW (and CVM SW/VKMS over DTLS/SRTP), RemoteDeviceTransport (USB/IP, serial/waypipe, marshaled RPCs for multi-device pooling with fail-closed node-bound fallback on pointer-ioctls), NodeBoundHandler VFIO hotplug, and 2-phase topology_changed/topology_ack hot-add and resource_yield/driver C-R.
+- **In Scope:** Serves synthetic `/sys/class` metadata and netlink `udev` `add`/`remove` events alongside rename-safe `/dev/*` stubs (`seccomp_unotify` `ADDFD`), `virtio-gpu` 2D/SW (and CVM SW/`VKMS` over DTLS/SRTP), and 2-phase `topology_changed`/`topology_ack` hot-add and `resource_yield`/`driver-C/R`, implementing `RemoteDeviceTransport` (USB/IP, serial/`waypipe`, marshaled RPCs for multi-device pooling with fail-closed `node-bound` fallback on pointer-`ioctl`s) and consuming `NodeBoundHandler` (VFIO hotplug, evacuation, dormant gating).
 - **Observability Boundary:** Instruments strictly against the **OpenTelemetry Rust API** (`traces`/`metrics`/`logs`) and W3C Trace Context—zero OTLP SDK or collector coupling.
 - **Out of Scope:** Vendor hardware drivers, VMM internals, and mesh routing.
 - **Language Policy:** 100% pure Rust in git (all bindings, eBPF, and tooling compiled/emitted from Rust).
