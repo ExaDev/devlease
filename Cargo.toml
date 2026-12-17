@@ -7,8 +7,8 @@ repository = "https://github.com/ExaDev/devlease"
 description = "Linux /dev/* Capability & Remote Accelerator Engine for Fabric"
 
 [dependencies]
-fabric-schema = { git = "https://github.com/ExaDev/fabric.git", tag = "m4-verified" }
-fabric-traits = { git = "https://github.com/ExaDev/fabric.git", tag = "m4-verified" }
+fabric-schema = { git = "https://github.com/ExaDev/fabric.git", rev = "af1390d652f4fe101681308ce40a299c37f44ad9" }
+fabric-traits = { git = "https://github.com/ExaDev/fabric.git", rev = "af1390d652f4fe101681308ce40a299c37f44ad9" }
 async-trait = "0.1"
 blake3 = "1.5"
 serde = { version = "1", features = ["derive"] }
