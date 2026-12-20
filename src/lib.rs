@@ -1,12 +1,25 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 //! Linux `/dev/*` capability engine & remote accelerator leasing (`devlease`):
 //! - Device capability `0+1`, synthetic `/sys` & `udev`, and rename-safe `/dev/*` stubs
 //! - 2D/SW `virtio-gpu` (microVM) vs `SW`/`VKMS` DTLS/SRTP (CVM) & `waypipe`
 //! - 2-phase `arbiter_epoch` `topology_changed` -> `topology_ack` (0 un-acked FD yanks)
 //! - 4-step `resource_yield`/driver-C/R + dormant hold blocking
 //! - Fail-closed pointer-`ioctl` rejection promoting to node-bound `VFIO` evacuation
+//! - Live Linux PCI/sysfs/dev scanner, `seccomp_unotify` policy, netlink `KOBJECT_UEVENT`,
+//!   and VFIO / CUDA-ROCm / `virtio-gpu` descriptor builders
+//! - Pure-Rust macOS `ext.apple/metal-objc2`, `ext.apple/mlx`, and `ext.apple/ane` adapters
+//!   with IOKit HID/battery/thermal owner preemption gating
+//! - Live `/run/fabric/runtimes/*.sock` `AF_UNIX` transport with `cas-direct` `SCM_RIGHTS`
+//!   FD handoff plus Windows DirectML descriptor contract
 
+pub mod apple_runtime;
+#[forbid(unsafe_code)]
+pub mod linux_devices;
+#[forbid(unsafe_code)]
+pub mod runtime_sock;
+#[forbid(unsafe_code)]
 pub mod sysfs_udev;
+#[forbid(unsafe_code)]
 pub mod topology;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,6 +34,28 @@ use fabric_traits::{
     DeviceAttachment, FabricError, FabricResult, NodeBoundHandler, RemoteDeviceTransport,
 };
 use serde::{Deserialize, Serialize};
+
+pub use apple_runtime::{
+    probe_apple_owner_preempt, probe_metal_device, AppleAcceleratorRuntime, AppleBackendKind,
+    AppleMetalDeviceInfo, ApplePreemptGate, ApplePreemptSnapshot, AppleThermalState,
+    APPLE_ANE_RUNTIME_ID, APPLE_METAL_RUNTIME_ID, APPLE_MLX_RUNTIME_ID,
+};
+#[cfg(target_os = "linux")]
+pub use linux_devices::NetlinkUeventSocket;
+pub use linux_devices::{
+    build_cuda_descriptor, build_rocm_descriptor, build_vfio_descriptor,
+    build_virtio_gpu_descriptor, parse_kobject_uevent, scan_dev_nodes_in, scan_linux_host_devices,
+    scan_sysfs_pci_dir, AcceleratorRpcDescriptor, ComputeBackendKind, DecodedIoctl,
+    HostDeviceInventory, IoctlAction, KernelUevent, PciDeviceInfo, SeccompAddFdRequest,
+    SeccompIoctlPolicy, VfioDescriptor, VirtioGpuDescriptor,
+};
+pub use runtime_sock::{
+    discover_runtime_sockets, runtime_socket_path, CasDirectFdHeader, DirectMlDescriptor,
+    PluginRpcRequest, PluginRpcResponse, DEFAULT_RUNTIME_SOCK_DIR, MAX_CAS_DIRECT_FDS,
+    WINDOWS_DIRECTML_LEGACY_ALIAS, WINDOWS_DIRECTML_RUNTIME_ID,
+};
+#[cfg(unix)]
+pub use runtime_sock::{recv_cas_direct_fds, send_cas_direct_fds};
 
 use crate::sysfs_udev::{DisplayMode, SysfsDescriptor, SysfsUdevRegistry, UdevEvent};
 use crate::topology::{ArbiterEpochCoordinator, YieldPhase};
@@ -113,7 +148,11 @@ impl LocalNodeBoundHandler {
 
 #[async_trait]
 impl NodeBoundHandler for LocalNodeBoundHandler {
-    async fn evacuate_to_host(&self, session_id: [u8; 16], target_host: HostId) -> FabricResult<()> {
+    async fn evacuate_to_host(
+        &self,
+        session_id: [u8; 16],
+        target_host: HostId,
+    ) -> FabricResult<()> {
         {
             let mut evac = self
                 .evacuations
@@ -431,7 +470,10 @@ impl<H: NodeBoundHandler> RemoteDeviceTransport for DevleaseEngine<H> {
             .attachments
             .lock()
             .map_err(|_| FabricError::Transport("attachments lock poisoned".into()))?;
-        att.insert((session_id, attachment.device_id.clone()), attachment.clone());
+        att.insert(
+            (session_id, attachment.device_id.clone()),
+            attachment.clone(),
+        );
         Ok(())
     }
 

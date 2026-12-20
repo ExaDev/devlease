@@ -7,14 +7,27 @@ repository = "https://github.com/ExaDev/devlease"
 description = "Linux /dev/* Capability & Remote Accelerator Engine for Fabric"
 
 [dependencies]
-fabric-schema = { git = "https://github.com/ExaDev/fabric.git", rev = "af1390d652f4fe101681308ce40a299c37f44ad9" }
-fabric-traits = { git = "https://github.com/ExaDev/fabric.git", rev = "af1390d652f4fe101681308ce40a299c37f44ad9" }
+fabric-schema = { git = "https://github.com/ExaDev/fabric.git", rev = "a0f04a0453dd6a1fa21444075113168cdcf31553" }
+fabric-traits = { git = "https://github.com/ExaDev/fabric.git", rev = "a0f04a0453dd6a1fa21444075113168cdcf31553" }
 async-trait = "0.1"
 blake3 = "1.5"
+minicbor = { version = "=2.3.1", default-features = false, features = ["alloc", "derive"] }
 serde = { version = "1", features = ["derive"] }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "net", "pipe"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSProcessInfo", "NSString"] }
+objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "MTLDevice"] }
+
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync"] }
+tempfile = "3"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
 
 [lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+dbg_macro = "deny"
