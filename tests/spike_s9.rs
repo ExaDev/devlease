@@ -150,10 +150,14 @@ async fn spike_s9_four_step_resource_yield_dormant_hold_and_pointer_ioctl_vfio_f
         .unwrap();
     assert_ne!(cr_digest.0, [0u8; 32]);
     let yields = engine.handler().yield_events().unwrap();
-    assert!(yields.iter().any(|(_, phase)| phase == "pause-and-drain-queues"));
+    assert!(yields
+        .iter()
+        .any(|(_, phase)| phase == "pause-and-drain-queues"));
     assert!(yields.iter().any(|(_, phase)| phase == "driver-checkpoint"));
     assert!(yields.iter().any(|(_, phase)| phase == "detach-and-rebind"));
-    assert!(yields.iter().any(|(_, phase)| phase == "resume-or-reattach"));
+    assert!(yields
+        .iter()
+        .any(|(_, phase)| phase == "resume-or-reattach"));
 
     // Scalar non-pointer ioctl succeeds cleanly.
     engine
@@ -169,9 +173,16 @@ async fn spike_s9_four_step_resource_yield_dormant_hold_and_pointer_ioctl_vfio_f
     assert!(matches!(err, FabricError::PointerIoctlFallback(_)));
 
     // Held node-bound session blocks Dormant transition until evacuated.
-    assert!(engine.handler().block_dormant_if_held(session_id).await.unwrap());
+    assert!(engine
+        .handler()
+        .block_dormant_if_held(session_id)
+        .await
+        .unwrap());
     assert_eq!(
-        engine.handler().vfio_state(session_id, "0000:41:00.0").unwrap(),
+        engine
+            .handler()
+            .vfio_state(session_id, "0000:41:00.0")
+            .unwrap(),
         Some(true)
     );
 
@@ -181,7 +192,11 @@ async fn spike_s9_four_step_resource_yield_dormant_hold_and_pointer_ioctl_vfio_f
         .evacuate_to_host(session_id, target_host)
         .await
         .unwrap();
-    assert!(!engine.handler().block_dormant_if_held(session_id).await.unwrap());
+    assert!(!engine
+        .handler()
+        .block_dormant_if_held(session_id)
+        .await
+        .unwrap());
     assert_eq!(
         engine.handler().evacuations().unwrap(),
         vec![(session_id, target_host)]
