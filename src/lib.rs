@@ -24,6 +24,8 @@ pub mod gpu_policy;
 pub mod gpu_sandbox;
 #[forbid(unsafe_code)]
 pub mod linux_devices;
+#[allow(unsafe_code)]
+pub mod metal_compute;
 #[forbid(unsafe_code)]
 pub mod node_bound;
 #[forbid(unsafe_code)]
