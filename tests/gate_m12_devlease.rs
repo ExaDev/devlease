@@ -10,10 +10,6 @@
 //!   - `FABRIC_LIVE_DEVLEASE_MACOS=1` (Apple Silicon Metal GPU + `IOKit` owner preemption)
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::fd::AsFd;
-use std::os::unix::net::UnixStream as StdUnixStream;
 use std::sync::Arc;
 
 use devlease::apple_runtime::{
@@ -22,126 +18,238 @@ use devlease::apple_runtime::{
     APPLE_MLX_RUNTIME_ID,
 };
 use devlease::linux_devices::{
-    build_cuda_descriptor, build_rocm_descriptor, build_vfio_descriptor,
-    build_virtio_gpu_descriptor, parse_kobject_uevent, scan_dev_nodes_in, scan_sysfs_pci_dir,
-    DecodedIoctl, IoctlAction, SeccompAddFdRequest, SeccompIoctlPolicy, AMD_ROCM_RUNTIME_ID,
-    NVIDIA_CUDA_RUNTIME_ID, SECCOMP_ADDFD_FLAG_SEND, SECCOMP_ADDFD_FLAG_SETFD,
+    parse_kobject_uevent, DecodedIoctl, IoctlAction, SeccompAddFdRequest, SeccompIoctlPolicy,
+    SECCOMP_ADDFD_FLAG_SEND, SECCOMP_ADDFD_FLAG_SETFD,
 };
 use devlease::runtime_sock::{
-    decode_cbor_frame, discover_runtime_sockets, encode_cbor_frame, recv_cas_direct_fds,
-    runtime_socket_path, send_cas_direct_fds, CasDirectFdHeader, DirectMlDescriptor,
-    PluginRpcRequest, PluginRpcResponse, WINDOWS_DIRECTML_LEGACY_ALIAS,
-    WINDOWS_DIRECTML_RUNTIME_ID,
+    DirectMlDescriptor, WINDOWS_DIRECTML_LEGACY_ALIAS, WINDOWS_DIRECTML_RUNTIME_ID,
 };
 use devlease::sysfs_udev::{DisplayMode, UdevEvent};
 use devlease::{DevleaseEngine, LocalNodeBoundHandler, RegisteredDeviceSpec};
 use fabric_schema::clock::BootTime;
 use fabric_schema::identity::{EntityId, HostId};
-use fabric_schema::lease::Digest32;
 use fabric_schema::runtime::{
-    ArtifactRoot, AttestationProfile, LivenessAndIdleSource, MediaType, RuntimeId,
-    StatePresenterKind,
+    ArtifactRoot, AttestationProfile, LivenessAndIdleSource, MediaType, StatePresenterKind,
 };
 use fabric_traits::{
     ExecutionRuntime, FabricError, PreemptReason, RemoteDeviceTransport, RuntimeClaimSpec,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{UnixListener, UnixStream};
 
-#[test]
-fn gate_m12_linux_sysfs_pci_scan_dev_nodes_and_descriptors() {
-    let dir = tempfile::tempdir().unwrap();
-    let pci_root = dir.path().join("sys/bus/pci/devices");
-    let dev_root = dir.path().join("dev");
+/// Contracts that need symbolic links, Unix sockets or file descriptors.
+#[cfg(unix)]
+mod unix {
+    use std::fs;
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::os::fd::AsFd;
+    use std::os::unix::net::UnixStream as StdUnixStream;
+    use std::sync::Arc;
 
-    // Synthetic NVIDIA GPU with IOMMU group 12.
-    let nv_dir = pci_root.join("000f:01:00.0");
-    fs::create_dir_all(&nv_dir).unwrap();
-    fs::write(nv_dir.join("vendor"), "0x10de\n").unwrap();
-    fs::write(nv_dir.join("device"), "0x2e12\n").unwrap();
-    fs::write(nv_dir.join("class"), "0x030000\n").unwrap();
-    std::os::unix::fs::symlink("../../../../bus/pci/drivers/nvidia", nv_dir.join("driver"))
+    use devlease::apple_runtime::{
+        AppleAcceleratorRuntime, AppleBackendKind, ApplePreemptGate, APPLE_METAL_RUNTIME_ID,
+    };
+    use devlease::linux_devices::{
+        build_cuda_descriptor, build_rocm_descriptor, build_vfio_descriptor,
+        build_virtio_gpu_descriptor, scan_dev_nodes_in, scan_sysfs_pci_dir, AMD_ROCM_RUNTIME_ID,
+        NVIDIA_CUDA_RUNTIME_ID,
+    };
+    use devlease::runtime_sock::{
+        decode_cbor_frame, discover_runtime_sockets, encode_cbor_frame, recv_cas_direct_fds,
+        runtime_socket_path, send_cas_direct_fds, CasDirectFdHeader, PluginRpcRequest,
+        PluginRpcResponse,
+    };
+    use devlease::sysfs_udev::DisplayMode;
+    use fabric_schema::identity::HostId;
+    use fabric_schema::lease::Digest32;
+    use fabric_schema::runtime::{RuntimeId, StatePresenterKind};
+    use fabric_traits::ExecutionRuntime;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{UnixListener, UnixStream};
+
+    #[test]
+    fn gate_m12_linux_sysfs_pci_scan_dev_nodes_and_descriptors() {
+        let dir = tempfile::tempdir().unwrap();
+        let pci_root = dir.path().join("sys/bus/pci/devices");
+        let dev_root = dir.path().join("dev");
+
+        // Synthetic NVIDIA GPU with IOMMU group 12.
+        let nv_dir = pci_root.join("000f:01:00.0");
+        fs::create_dir_all(&nv_dir).unwrap();
+        fs::write(nv_dir.join("vendor"), "0x10de\n").unwrap();
+        fs::write(nv_dir.join("device"), "0x2e12\n").unwrap();
+        fs::write(nv_dir.join("class"), "0x030000\n").unwrap();
+        std::os::unix::fs::symlink("../../../../bus/pci/drivers/nvidia", nv_dir.join("driver"))
+            .unwrap();
+        std::os::unix::fs::symlink(
+            "../../../../kernel/iommu_groups/12",
+            nv_dir.join("iommu_group"),
+        )
         .unwrap();
-    std::os::unix::fs::symlink(
-        "../../../../kernel/iommu_groups/12",
-        nv_dir.join("iommu_group"),
-    )
-    .unwrap();
 
-    // Synthetic AMD accelerator.
-    let amd_dir = pci_root.join("0004:01:00.0");
-    fs::create_dir_all(&amd_dir).unwrap();
-    fs::write(amd_dir.join("vendor"), "0x1002\n").unwrap();
-    fs::write(amd_dir.join("device"), "0x740c\n").unwrap();
-    fs::write(amd_dir.join("class"), "0x120000\n").unwrap();
+        // Synthetic AMD accelerator.
+        let amd_dir = pci_root.join("0004:01:00.0");
+        fs::create_dir_all(&amd_dir).unwrap();
+        fs::write(amd_dir.join("vendor"), "0x1002\n").unwrap();
+        fs::write(amd_dir.join("device"), "0x740c\n").unwrap();
+        fs::write(amd_dir.join("class"), "0x120000\n").unwrap();
 
-    // Synthetic /dev layout.
-    fs::create_dir_all(dev_root.join("dri")).unwrap();
-    fs::create_dir_all(dev_root.join("vfio")).unwrap();
-    fs::write(dev_root.join("nvidia0"), b"").unwrap();
-    fs::write(dev_root.join("nvidiactl"), b"").unwrap();
-    fs::write(dev_root.join("dri/renderD128"), b"").unwrap();
-    fs::write(dev_root.join("vfio/vfio"), b"").unwrap();
-    fs::write(dev_root.join("vfio/12"), b"").unwrap();
+        // Synthetic /dev layout.
+        fs::create_dir_all(dev_root.join("dri")).unwrap();
+        fs::create_dir_all(dev_root.join("vfio")).unwrap();
+        fs::write(dev_root.join("nvidia0"), b"").unwrap();
+        fs::write(dev_root.join("nvidiactl"), b"").unwrap();
+        fs::write(dev_root.join("dri/renderD128"), b"").unwrap();
+        fs::write(dev_root.join("vfio/vfio"), b"").unwrap();
+        fs::write(dev_root.join("vfio/12"), b"").unwrap();
 
-    let pci = scan_sysfs_pci_dir(&pci_root).unwrap();
-    assert_eq!(pci.len(), 2);
-    let amd = &pci[0];
-    let nv = &pci[1];
-    assert!(amd.is_amd() && amd.is_display_or_accel());
-    assert!(nv.is_nvidia() && nv.is_display_or_accel());
-    assert_eq!(nv.driver.as_deref(), Some("nvidia"));
-    assert_eq!(nv.iommu_group, Some(12));
+        let pci = scan_sysfs_pci_dir(&pci_root).unwrap();
+        assert_eq!(pci.len(), 2);
+        let amd = &pci[0];
+        let nv = &pci[1];
+        assert!(amd.is_amd() && amd.is_display_or_accel());
+        assert!(nv.is_nvidia() && nv.is_display_or_accel());
+        assert_eq!(nv.driver.as_deref(), Some("nvidia"));
+        assert_eq!(nv.iommu_group, Some(12));
 
-    let (nvidia_nodes, dri_nodes, vfio_nodes) = scan_dev_nodes_in(&dev_root);
-    assert_eq!(nvidia_nodes.len(), 2);
-    assert_eq!(dri_nodes.len(), 1);
-    assert_eq!(vfio_nodes.len(), 2);
+        let (nvidia_nodes, dri_nodes, vfio_nodes) = scan_dev_nodes_in(&dev_root);
+        assert_eq!(nvidia_nodes.len(), 2);
+        assert_eq!(dri_nodes.len(), 1);
+        assert_eq!(vfio_nodes.len(), 2);
 
-    let vfio = build_vfio_descriptor(nv, &dev_root).unwrap();
-    assert!(vfio.node_bound && vfio.reset_supported);
-    assert!(vfio
-        .vfio_group_path
-        .as_deref()
-        .unwrap()
-        .ends_with("vfio/12"));
+        let vfio = build_vfio_descriptor(nv, &dev_root).unwrap();
+        assert!(vfio.node_bound && vfio.reset_supported);
+        assert!(vfio
+            .vfio_group_path
+            .as_deref()
+            .unwrap()
+            .ends_with("vfio/12"));
 
-    let cuda = build_cuda_descriptor(
-        "gpu-gb10-0",
-        nv,
-        128 * 1024 * 1024 * 1024,
-        Some("580.178.04".into()),
-        nvidia_nodes,
-    )
-    .unwrap();
-    assert_eq!(cuda.runtime_id.as_str(), NVIDIA_CUDA_RUNTIME_ID);
-    assert!(cuda.remoteable_rpc && cuda.pointer_ioctl_fallback_vfio);
+        let cuda = build_cuda_descriptor(
+            "gpu-gb10-0",
+            nv,
+            128 * 1024 * 1024 * 1024,
+            Some("580.178.04".into()),
+            nvidia_nodes,
+        )
+        .unwrap();
+        assert_eq!(cuda.runtime_id.as_str(), NVIDIA_CUDA_RUNTIME_ID);
+        assert!(cuda.remoteable_rpc && cuda.pointer_ioctl_fallback_vfio);
 
-    let rocm = build_rocm_descriptor(
-        "gpu-mi250-0",
-        amd,
-        64 * 1024 * 1024 * 1024,
-        Some("6.2".into()),
-        dri_nodes,
-    )
-    .unwrap();
-    assert_eq!(rocm.runtime_id.as_str(), AMD_ROCM_RUNTIME_ID);
+        let rocm = build_rocm_descriptor(
+            "gpu-mi250-0",
+            amd,
+            64 * 1024 * 1024 * 1024,
+            Some("6.2".into()),
+            dri_nodes,
+        )
+        .unwrap();
+        assert_eq!(rocm.runtime_id.as_str(), AMD_ROCM_RUNTIME_ID);
 
-    let microvm_gpu = build_virtio_gpu_descriptor(false, None, Some("/dev/dri/renderD128".into()));
-    assert_eq!(microvm_gpu.mode, DisplayMode::VirtioGpu2dSw);
-    assert!(microvm_gpu.virgl_3d_disabled && !microvm_gpu.dtls_srtp_required);
+        let microvm_gpu =
+            build_virtio_gpu_descriptor(false, None, Some("/dev/dri/renderD128".into()));
+        assert_eq!(microvm_gpu.mode, DisplayMode::VirtioGpu2dSw);
+        assert!(microvm_gpu.virgl_3d_disabled && !microvm_gpu.dtls_srtp_required);
 
-    let waypipe_gpu = build_virtio_gpu_descriptor(false, Some("/run/waypipe.sock".into()), None);
-    assert_eq!(waypipe_gpu.mode, DisplayMode::WaypipeForward);
-    assert_eq!(
-        waypipe_gpu.waypipe_socket.as_deref(),
-        Some("/run/waypipe.sock")
-    );
+        let waypipe_gpu =
+            build_virtio_gpu_descriptor(false, Some("/run/waypipe.sock".into()), None);
+        assert_eq!(waypipe_gpu.mode, DisplayMode::WaypipeForward);
+        assert_eq!(
+            waypipe_gpu.waypipe_socket.as_deref(),
+            Some("/run/waypipe.sock")
+        );
 
-    let cvm_gpu = build_virtio_gpu_descriptor(true, Some("/run/ignored.sock".into()), None);
-    assert_eq!(cvm_gpu.mode, DisplayMode::CvmSwVkmsDtlsSrtp);
-    assert!(cvm_gpu.virgl_3d_disabled && cvm_gpu.dtls_srtp_required);
-    assert!(cvm_gpu.waypipe_socket.is_none());
+        let cvm_gpu = build_virtio_gpu_descriptor(true, Some("/run/ignored.sock".into()), None);
+        assert_eq!(cvm_gpu.mode, DisplayMode::CvmSwVkmsDtlsSrtp);
+        assert!(cvm_gpu.virgl_3d_disabled && cvm_gpu.dtls_srtp_required);
+        assert!(cvm_gpu.waypipe_socket.is_none());
+    }
+
+    #[tokio::test]
+    async fn gate_m12_runtime_sock_discovery_cbor_and_cas_direct_scm_rights() {
+        // 1. Real AF_UNIX socketpair zero-copy cas-direct SCM_RIGHTS FD handoff.
+        let (tx_sock, rx_sock) = StdUnixStream::pair().unwrap();
+        let mut tensor_file = tempfile::tempfile().unwrap();
+        let payload = b"fabric-m12-cas-direct-metal-tensor-weights-v1";
+        tensor_file.write_all(payload).unwrap();
+        tensor_file.flush().unwrap();
+        tensor_file.seek(SeekFrom::Start(0)).unwrap();
+        let digest = Digest32(*blake3::hash(payload).as_bytes());
+
+        let header = CasDirectFdHeader {
+            digest,
+            byte_len: payload.len() as u64,
+            media_type: "application/vnd.apple.metal.library+cas".into(),
+            read_only: true,
+            fd_count: 1,
+        };
+        send_cas_direct_fds(&tx_sock, &header, &[tensor_file.as_fd()]).unwrap();
+
+        let (rx_header, mut rx_fds) = recv_cas_direct_fds(&rx_sock, 4).unwrap();
+        assert_eq!(rx_header, header);
+        assert_eq!(rx_fds.len(), 1);
+        let mut rx_file = fs::File::from(rx_fds.pop().unwrap());
+        rx_file.seek(SeekFrom::Start(0)).unwrap();
+        let mut read_back = Vec::new();
+        rx_file.read_to_end(&mut read_back).unwrap();
+        assert_eq!(read_back, payload);
+        assert_eq!(Digest32(*blake3::hash(&read_back).as_bytes()), digest);
+
+        // 2. Discovery + length-prefixed minicbor GetCapabilities RPC over AF_UNIX listener.
+        let dir = tempfile::tempdir().unwrap();
+        let rt_id = RuntimeId::new(APPLE_METAL_RUNTIME_ID).unwrap();
+        let sock_path = runtime_socket_path(dir.path(), &rt_id);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let found = discover_runtime_sockets(dir.path()).unwrap();
+        assert_eq!(found, vec![sock_path.clone()]);
+
+        let gate = Arc::new(ApplePreemptGate::default());
+        let rt = AppleAcceleratorRuntime::new(
+            AppleBackendKind::MetalObjc2,
+            HostId([7u8; 32]),
+            None,
+            gate,
+            4,
+        )
+        .unwrap();
+        let expected_caps = rt.capabilities().clone();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut len_buf = [0u8; 4];
+            stream.read_exact(&mut len_buf).await.unwrap();
+            let len = u32::from_be_bytes(len_buf) as usize;
+            let mut full = Vec::with_capacity(4 + len);
+            full.extend_from_slice(&len_buf);
+            full.resize(4 + len, 0);
+            stream.read_exact(&mut full[4..]).await.unwrap();
+            let req: PluginRpcRequest = decode_cbor_frame(&full).unwrap();
+            assert_eq!(req, PluginRpcRequest::GetCapabilities);
+            let resp_frame =
+                encode_cbor_frame(&PluginRpcResponse::Capabilities(expected_caps)).unwrap();
+            stream.write_all(&resp_frame).await.unwrap();
+            stream.flush().await.unwrap();
+        });
+
+        let mut client = UnixStream::connect(&sock_path).await.unwrap();
+        let req_frame = encode_cbor_frame(&PluginRpcRequest::GetCapabilities).unwrap();
+        client.write_all(&req_frame).await.unwrap();
+        client.flush().await.unwrap();
+        let mut len_buf = [0u8; 4];
+        client.read_exact(&mut len_buf).await.unwrap();
+        let len = u32::from_be_bytes(len_buf) as usize;
+        let mut full = Vec::with_capacity(4 + len);
+        full.extend_from_slice(&len_buf);
+        full.resize(4 + len, 0);
+        client.read_exact(&mut full[4..]).await.unwrap();
+        let resp: PluginRpcResponse = decode_cbor_frame(&full).unwrap();
+        match resp {
+            PluginRpcResponse::Capabilities(caps) => {
+                assert_eq!(caps.runtime_id.as_str(), APPLE_METAL_RUNTIME_ID);
+                assert_eq!(caps.state_presenters, vec![StatePresenterKind::CasDirect]);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+        server.await.unwrap();
+    }
 }
 
 #[test]
@@ -225,94 +333,6 @@ fn gate_m12_seccomp_unotify_policy_and_kobject_uevent_parser() {
 }
 
 #[tokio::test]
-async fn gate_m12_runtime_sock_discovery_cbor_and_cas_direct_scm_rights() {
-    // 1. Real AF_UNIX socketpair zero-copy cas-direct SCM_RIGHTS FD handoff.
-    let (tx_sock, rx_sock) = StdUnixStream::pair().unwrap();
-    let mut tensor_file = tempfile::tempfile().unwrap();
-    let payload = b"fabric-m12-cas-direct-metal-tensor-weights-v1";
-    tensor_file.write_all(payload).unwrap();
-    tensor_file.flush().unwrap();
-    tensor_file.seek(SeekFrom::Start(0)).unwrap();
-    let digest = Digest32(*blake3::hash(payload).as_bytes());
-
-    let header = CasDirectFdHeader {
-        digest,
-        byte_len: payload.len() as u64,
-        media_type: "application/vnd.apple.metal.library+cas".into(),
-        read_only: true,
-        fd_count: 1,
-    };
-    send_cas_direct_fds(&tx_sock, &header, &[tensor_file.as_fd()]).unwrap();
-
-    let (rx_header, mut rx_fds) = recv_cas_direct_fds(&rx_sock, 4).unwrap();
-    assert_eq!(rx_header, header);
-    assert_eq!(rx_fds.len(), 1);
-    let mut rx_file = fs::File::from(rx_fds.pop().unwrap());
-    rx_file.seek(SeekFrom::Start(0)).unwrap();
-    let mut read_back = Vec::new();
-    rx_file.read_to_end(&mut read_back).unwrap();
-    assert_eq!(read_back, payload);
-    assert_eq!(Digest32(*blake3::hash(&read_back).as_bytes()), digest);
-
-    // 2. Discovery + length-prefixed minicbor GetCapabilities RPC over AF_UNIX listener.
-    let dir = tempfile::tempdir().unwrap();
-    let rt_id = RuntimeId::new(APPLE_METAL_RUNTIME_ID).unwrap();
-    let sock_path = runtime_socket_path(dir.path(), &rt_id);
-    let listener = UnixListener::bind(&sock_path).unwrap();
-    let found = discover_runtime_sockets(dir.path()).unwrap();
-    assert_eq!(found, vec![sock_path.clone()]);
-
-    let gate = Arc::new(ApplePreemptGate::default());
-    let rt = AppleAcceleratorRuntime::new(
-        AppleBackendKind::MetalObjc2,
-        HostId([7u8; 32]),
-        None,
-        gate,
-        4,
-    )
-    .unwrap();
-    let expected_caps = rt.capabilities().clone();
-
-    let server = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let mut len_buf = [0u8; 4];
-        stream.read_exact(&mut len_buf).await.unwrap();
-        let len = u32::from_be_bytes(len_buf) as usize;
-        let mut full = Vec::with_capacity(4 + len);
-        full.extend_from_slice(&len_buf);
-        full.resize(4 + len, 0);
-        stream.read_exact(&mut full[4..]).await.unwrap();
-        let req: PluginRpcRequest = decode_cbor_frame(&full).unwrap();
-        assert_eq!(req, PluginRpcRequest::GetCapabilities);
-        let resp_frame =
-            encode_cbor_frame(&PluginRpcResponse::Capabilities(expected_caps)).unwrap();
-        stream.write_all(&resp_frame).await.unwrap();
-        stream.flush().await.unwrap();
-    });
-
-    let mut client = UnixStream::connect(&sock_path).await.unwrap();
-    let req_frame = encode_cbor_frame(&PluginRpcRequest::GetCapabilities).unwrap();
-    client.write_all(&req_frame).await.unwrap();
-    client.flush().await.unwrap();
-    let mut len_buf = [0u8; 4];
-    client.read_exact(&mut len_buf).await.unwrap();
-    let len = u32::from_be_bytes(len_buf) as usize;
-    let mut full = Vec::with_capacity(4 + len);
-    full.extend_from_slice(&len_buf);
-    full.resize(4 + len, 0);
-    client.read_exact(&mut full[4..]).await.unwrap();
-    let resp: PluginRpcResponse = decode_cbor_frame(&full).unwrap();
-    match resp {
-        PluginRpcResponse::Capabilities(caps) => {
-            assert_eq!(caps.runtime_id.as_str(), APPLE_METAL_RUNTIME_ID);
-            assert_eq!(caps.state_presenters, vec![StatePresenterKind::CasDirect]);
-        }
-        other => panic!("unexpected response: {other:?}"),
-    }
-    server.await.unwrap();
-}
-
-#[tokio::test]
 async fn gate_m12_apple_runtimes_iokit_preempt_and_windows_directml() {
     let gate = Arc::new(ApplePreemptGate::default());
     let host_id = HostId([0x42; 32]);
@@ -362,7 +382,12 @@ async fn gate_m12_apple_runtimes_iokit_preempt_and_windows_directml() {
             extra: BTreeMap::new(),
         };
         let handle = rt.claim(spec.clone()).await.unwrap();
+        let claimed = rt.instance_status(&handle).await.unwrap();
+        assert_eq!((claimed.active_vcpus, claimed.memory_bytes), (4, 4 << 30));
         rt.resize(&handle, 8, 8 * 1024 * 1024 * 1024).await.unwrap();
+        let resized = rt.instance_status(&handle).await.unwrap();
+        assert_eq!(resized.session_id, session_id);
+        assert_eq!((resized.active_vcpus, resized.memory_bytes), (8, 8 << 30));
 
         // Owner HID activity pauses active leases and blocks new claims/resizes.
         let hid_snap = ApplePreemptSnapshot {
@@ -421,6 +446,10 @@ async fn gate_m12_apple_runtimes_iokit_preempt_and_windows_directml() {
         let ckpt = rt.checkpoint(&handle).await.unwrap();
         assert_ne!(ckpt.cas_root.0, [0u8; 32]);
         rt.quiesce(&handle).await.unwrap();
+        assert!(matches!(
+            rt.instance_status(&handle).await,
+            Err(FabricError::NotFound(_))
+        ));
     }
 
     // Windows DirectML descriptor contract.
@@ -529,8 +558,9 @@ fn live_probe_linux_nvidia_and_sysfs() {
         "expected /dev/nvidia0"
     );
 
-    let vfio = build_vfio_descriptor(nv, std::path::Path::new("/dev")).unwrap();
-    let cuda = build_cuda_descriptor("gpu-live-0", nv, 0, None, inv.nvidia_nodes.clone()).unwrap();
+    let vfio = devlease::build_vfio_descriptor(nv, std::path::Path::new("/dev")).unwrap();
+    let cuda = devlease::build_cuda_descriptor("gpu-live-0", nv, 0, None, inv.nvidia_nodes.clone())
+        .unwrap();
     println!("LIVE_LINUX_VFIO {vfio:?}");
     println!("LIVE_LINUX_CUDA {cuda:?}");
 
