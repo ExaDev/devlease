@@ -14,6 +14,7 @@ blake3 = "1.5"
 minicbor = { version = "=2.3.1", default-features = false, features = ["alloc", "derive"] }
 serde = { version = "1", features = ["derive"] }
 libloading = "0.9"
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs", "net", "pipe"] }

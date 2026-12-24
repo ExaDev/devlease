@@ -66,7 +66,7 @@ impl TopologyTransition {
         self.issued_at_boot.saturating_add_ms(self.grace_ttl_ms)
     }
 
-    /// Whether the second phase may tear the device down at `now_boot`.
+    /// Whether the first phase is over at `now_boot`, so that a removed device may be torn down.
     pub fn may_tear_down(&self, now_boot: BootTime) -> bool {
         self.awaiting.is_empty() || self.deadline().is_expired_at(now_boot)
     }
@@ -181,6 +181,15 @@ impl ArbiterEpochCoordinator {
         self.transitions.get(&topology_seq)
     }
 
+    /// Whether no removal of `device_id` still waits for a rank at `now_boot`.
+    #[must_use]
+    pub fn may_tear_down(&self, device_id: &str, now_boot: BootTime) -> bool {
+        self.transitions
+            .values()
+            .filter(|tr| tr.device_id == device_id && tr.delta == DeviceDelta::Removed)
+            .all(|tr| tr.may_tear_down(now_boot))
+    }
+
     /// Whether `device_id` is on its way out.
     #[must_use]
     pub fn is_draining(&self, device_id: &str) -> bool {
@@ -216,6 +225,29 @@ impl ArbiterEpochCoordinator {
             self.transitions.remove(&seq);
         }
         Ok(())
+    }
+
+    /// End the addition `topology_seq` when every rank has acknowledged it or its grace period is over, and return the ranks that stayed silent.
+    ///
+    /// # Errors
+    ///
+    /// [`FabricError::InvalidState`] while a rank may still acknowledge, and for a removal, which ends when its ranks lose the device.
+    pub fn finish_addition(
+        &mut self,
+        topology_seq: u64,
+        now_boot: BootTime,
+    ) -> FabricResult<BTreeSet<[u8; 16]>> {
+        let Some(tr) = self.transitions.get(&topology_seq) else {
+            return Ok(BTreeSet::new());
+        };
+        if tr.delta != DeviceDelta::Added || !tr.may_tear_down(now_boot) {
+            return Err(FabricError::InvalidState(format!(
+                "topology change {topology_seq} is still in progress"
+            )));
+        }
+        let silent = tr.awaiting.clone();
+        self.transitions.remove(&topology_seq);
+        Ok(silent)
     }
 
     /// Second phase: take `device_id` from the rank `session_id`.
