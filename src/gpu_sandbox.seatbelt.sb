@@ -1,0 +1,31 @@
+(version 1)
+(deny default)
+(import "system.sb")
+
+(allow process-fork)
+(allow process-exec*)
+(allow signal (target same-sandbox))
+(allow sysctl-read)
+
+(allow file-read*
+       (literal "/")
+       (literal "/private/var/select/sh")
+       (subpath "/bin")
+       (subpath "/sbin")
+       (subpath "/usr")
+       (subpath "/opt/homebrew")
+       (subpath "/Library/Developer")
+       (subpath "/private/etc/ssl"))
+(allow file-map-executable
+       (subpath "/usr")
+       (subpath "/opt/homebrew")
+       (subpath "/Library/Developer"))
+
+(allow file-read-metadata (path-ancestors (param "WORKSPACE")))
+(allow file-read* file-write* file-map-executable (subpath (param "WORKSPACE")))
+
+(system-graphics)
+
+(when (equal? (param "SHARE_NETWORK") "yes")
+      (allow network*)
+      (system-network))
