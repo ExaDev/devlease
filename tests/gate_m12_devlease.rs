@@ -498,7 +498,9 @@ async fn gate_m12_two_phase_arbiter_epoch_and_four_step_yield() {
         .unwrap();
     assert_eq!((epoch, seq), (1, 1));
     assert!(matches!(
-        engine.detach_at_boot(session_id, "gpu-gb10-0", t0.saturating_add_ms(500)),
+        engine
+            .detach_at_boot(session_id, "gpu-gb10-0", t0.saturating_add_ms(500))
+            .await,
         Err(FabricError::InvalidState(_))
     ));
     engine
@@ -506,6 +508,7 @@ async fn gate_m12_two_phase_arbiter_epoch_and_four_step_yield() {
         .unwrap();
     engine
         .detach_at_boot(session_id, "gpu-gb10-0", t0.saturating_add_ms(500))
+        .await
         .unwrap();
 
     let digest = engine

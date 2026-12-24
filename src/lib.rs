@@ -194,14 +194,19 @@ impl NodeBoundHandler for LocalNodeBoundHandler {
         pci_bdf: &str,
         attach: bool,
     ) -> FabricResult<()> {
-        {
+        let has_another = {
             let mut guard = self
                 .vfio_attached
                 .lock()
                 .map_err(|_| FabricError::Transport("vfio_attached lock poisoned".into()))?;
             guard.insert((session_id, pci_bdf.to_string()), attach);
+            guard
+                .iter()
+                .any(|((session, _), attached)| *session == session_id && *attached)
+        };
+        if attach || !has_another {
+            self.mark_held(session_id, attach)?;
         }
-        self.mark_held(session_id, attach)?;
         Ok(())
     }
 
@@ -419,13 +424,92 @@ impl<H: NodeBoundHandler> DevleaseEngine<H> {
             .finish_addition(topology_seq, now_boot)
     }
 
-    /// Execute the 2-phase safe detach at an explicit `BootTime` (blocked before ack or `grace_ttl_ms`).
-    pub fn detach_at_boot(
+    /// Whether the host can checkpoint the state that `ranks` have on the device. The state of a passed-through device belongs to the guest, out of the host's sight.
+    ///
+    /// # Errors
+    ///
+    /// [`FabricError::NotFound`] for a device that was not registered.
+    pub fn can_checkpoint(
+        &self,
+        ranks: &BTreeSet<[u8; 16]>,
+        device_id: &str,
+    ) -> FabricResult<bool> {
+        let checkpointable = self.device(device_id)?.metrics.checkpointable;
+        let att = self
+            .attachments
+            .lock()
+            .map_err(|_| FabricError::Transport("attachments lock poisoned".into()))?;
+        Ok(checkpointable
+            && !ranks.iter().any(|rank| {
+                att.get(&(*rank, device_id.to_string()))
+                    .is_some_and(|attachment| attachment.node_bound)
+            }))
+    }
+
+    /// Record an attachment, after plugging in a device that the session gets by passthrough.
+    async fn begin_attachment(
+        &self,
+        session_id: [u8; 16],
+        attachment: DeviceAttachment,
+    ) -> FabricResult<()> {
+        let pci_bdf = self.device(&attachment.device_id)?.pci_bdf;
+        if attachment.node_bound {
+            self.handler
+                .vfio_hotplug(session_id, &pci_bdf, true)
+                .await?;
+        }
+        self.attachments
+            .lock()
+            .map_err(|_| FabricError::Transport("attachments lock poisoned".into()))?
+            .insert((session_id, attachment.device_id.clone()), attachment);
+        Ok(())
+    }
+
+    /// Undo [`Self::begin_attachment`], and return the attachment if there was one.
+    ///
+    /// The attachment decides whether a device has to be unplugged. The descriptor cannot, because it changes with a rejected pointer `ioctl`.
+    async fn end_attachment(
+        &self,
+        session_id: [u8; 16],
+        device_id: &str,
+    ) -> FabricResult<Option<DeviceAttachment>> {
+        let key = (session_id, device_id.to_string());
+        let attachment = self
+            .attachments
+            .lock()
+            .map_err(|_| FabricError::Transport("attachments lock poisoned".into()))?
+            .get(&key)
+            .cloned();
+        if attachment.as_ref().is_some_and(|held| held.node_bound) {
+            let pci_bdf = self.device(device_id)?.pci_bdf;
+            self.handler
+                .vfio_hotplug(session_id, &pci_bdf, false)
+                .await?;
+        }
+        self.attachments
+            .lock()
+            .map_err(|_| FabricError::Transport("attachments lock poisoned".into()))?
+            .remove(&key);
+        Ok(attachment)
+    }
+
+    /// Execute the 2-phase safe detach at an explicit `BootTime` (blocked before ack or `grace_ttl_ms`). A passed-through device is unplugged from the session.
+    ///
+    /// # Errors
+    ///
+    /// [`FabricError::InvalidState`] while the removal waits for a rank, and the error of the [`NodeBoundHandler`] when the device could not be unplugged. The session then still has the device, a removal in progress stays in progress, and the call can be repeated.
+    pub async fn detach_at_boot(
         &self,
         session_id: [u8; 16],
         device_id: &str,
         now_boot: BootTime,
     ) -> FabricResult<()> {
+        self.arbiter
+            .lock()
+            .map_err(|_| FabricError::Transport("arbiter lock poisoned".into()))?
+            .check_revocable(session_id, device_id, now_boot)?;
+        // The removal ends only after the device is gone, because its end lets other sessions open the device.
+        self.end_attachment(session_id, device_id).await?;
         let topo_seq = {
             let mut arbiter = self
                 .arbiter
@@ -434,13 +518,6 @@ impl<H: NodeBoundHandler> DevleaseEngine<H> {
             arbiter.revoke_after_ack_or_grace(session_id, device_id, now_boot)?;
             arbiter.topology_seq()
         };
-        {
-            let mut att = self
-                .attachments
-                .lock()
-                .map_err(|_| FabricError::Transport("attachments lock poisoned".into()))?;
-            att.remove(&(session_id, device_id.to_string()));
-        }
         let mut sys = self
             .sysfs
             .lock()
@@ -452,21 +529,16 @@ impl<H: NodeBoundHandler> DevleaseEngine<H> {
         Ok(())
     }
 
-    /// Execute the full 4-step `resource_yield` / driver-C/R pipeline against [`NodeBoundHandler`].
+    /// Execute the full 4-step `resource_yield` / driver-C/R pipeline against [`NodeBoundHandler`], and return [`RemoteDeviceTransport::checkpoint_device_state`].
+    ///
+    /// The third step ends the session's attachment and unplugs a passed-through device. With `reattach_vfio` the fourth step restores what the third ended, and no more.
     pub async fn run_four_step_yield_cr(
         &self,
         session_id: [u8; 16],
         device_id: &str,
         reattach_vfio: bool,
     ) -> FabricResult<Digest32> {
-        let pci_bdf = {
-            let sys = self
-                .sysfs
-                .lock()
-                .map_err(|_| FabricError::Transport("sysfs lock poisoned".into()))?;
-            sys.descriptor(device_id)?.pci_bdf.clone()
-        };
-
+        self.device(device_id)?;
         self.handler
             .emit_resource_yield(device_id, YieldPhase::PauseAndDrainQueues.as_label())
             .await?;
@@ -474,16 +546,12 @@ impl<H: NodeBoundHandler> DevleaseEngine<H> {
         self.handler
             .emit_resource_yield(device_id, YieldPhase::DriverCheckpoint.as_label())
             .await?;
-        self.handler
-            .vfio_hotplug(session_id, &pci_bdf, false)
-            .await?;
+        let ended = self.end_attachment(session_id, device_id).await?;
         self.handler
             .emit_resource_yield(device_id, YieldPhase::DetachAndRebind.as_label())
             .await?;
-        if reattach_vfio {
-            self.handler
-                .vfio_hotplug(session_id, &pci_bdf, true)
-                .await?;
+        if let (true, Some(attachment)) = (reattach_vfio, ended) {
+            self.begin_attachment(session_id, attachment).await?;
         }
         self.handler
             .emit_resource_yield(device_id, YieldPhase::ResumeOrReattach.as_label())
@@ -570,35 +638,11 @@ impl<H: NodeBoundHandler> RemoteDeviceTransport for DevleaseEngine<H> {
         session_id: [u8; 16],
         attachment: &DeviceAttachment,
     ) -> FabricResult<()> {
-        let pci_bdf = {
-            let arbiter = self
-                .arbiter
-                .lock()
-                .map_err(|_| FabricError::Transport("arbiter lock poisoned".into()))?;
-            arbiter.validate_epoch(attachment.arbiter_epoch)?;
-            drop(arbiter);
-
-            let sys = self
-                .sysfs
-                .lock()
-                .map_err(|_| FabricError::Transport("sysfs lock poisoned".into()))?;
-            sys.descriptor(&attachment.device_id)?.pci_bdf.clone()
-        };
-
-        if attachment.node_bound {
-            self.handler
-                .vfio_hotplug(session_id, &pci_bdf, true)
-                .await?;
-        }
-        let mut att = self
-            .attachments
+        self.arbiter
             .lock()
-            .map_err(|_| FabricError::Transport("attachments lock poisoned".into()))?;
-        att.insert(
-            (session_id, attachment.device_id.clone()),
-            attachment.clone(),
-        );
-        Ok(())
+            .map_err(|_| FabricError::Transport("arbiter lock poisoned".into()))?
+            .validate_epoch(attachment.arbiter_epoch)?;
+        self.begin_attachment(session_id, attachment.clone()).await
     }
 
     async fn reject_pointer_ioctl_to_node_bound(
@@ -687,5 +731,6 @@ impl<H: NodeBoundHandler> RemoteDeviceTransport for DevleaseEngine<H> {
 
     async fn detach(&self, session_id: [u8; 16], device_id: &str) -> FabricResult<()> {
         self.detach_at_boot(session_id, device_id, BootTime::now())
+            .await
     }
 }

@@ -100,7 +100,9 @@ async fn spike_s9_two_phase_topology_ack_zero_unacked_yanks_and_malleable_hrw_ga
     // Attempting premature un-acked FD yank before grace_ttl_ms expires is blocked!
     let too_early = start.saturating_add_ms(1_000);
     assert!(matches!(
-        engine.detach_at_boot(session_id, "gpu-l4-0", too_early),
+        engine
+            .detach_at_boot(session_id, "gpu-l4-0", too_early)
+            .await,
         Err(FabricError::InvalidState(_))
     ));
 
@@ -110,6 +112,7 @@ async fn spike_s9_two_phase_topology_ack_zero_unacked_yanks_and_malleable_hrw_ga
         .unwrap();
     engine
         .detach_at_boot(session_id, "gpu-l4-0", too_early)
+        .await
         .unwrap();
 
     // Un-acked FD yank is ALSO permitted only after grace_ttl_ms expires on CLOCK_BOOTTIME.
@@ -120,6 +123,7 @@ async fn spike_s9_two_phase_topology_ack_zero_unacked_yanks_and_malleable_hrw_ga
     let past_ttl = start.saturating_add_ms(5_000);
     engine
         .detach_at_boot(session_id, "gpu-l4-0", past_ttl)
+        .await
         .unwrap();
 
     // Malleable HRW gang coordinator tracks epochs cleanly across hot-add / hot-remove.
