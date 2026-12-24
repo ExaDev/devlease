@@ -36,3 +36,4 @@ unsafe_op_in_unsafe_fn = "deny"
 
 [lints.clippy]
 dbg_macro = "deny"
+undocumented_unsafe_blocks = "deny"
