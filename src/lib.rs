@@ -58,7 +58,7 @@ pub use runtime_sock::{
 pub use runtime_sock::{recv_cas_direct_fds, send_cas_direct_fds};
 
 use crate::sysfs_udev::{DisplayMode, SysfsDescriptor, SysfsUdevRegistry, UdevEvent};
-use crate::topology::{ArbiterEpochCoordinator, YieldPhase};
+use crate::topology::{ArbiterEpochCoordinator, DeviceDelta, TopologyTransition, YieldPhase};
 
 /// Configuration for registering a host accelerator/device into [`DevleaseEngine`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -250,6 +250,7 @@ impl<H: NodeBoundHandler> DevleaseEngine<H> {
         Ok(desc)
     }
 
+    /// Announce to one rank that it will lose `device_id`, and return the `(arbiter_epoch, topology_seq)` it has to acknowledge.
     pub fn begin_topology_change(
         &self,
         session_id: [u8; 16],
@@ -257,37 +258,84 @@ impl<H: NodeBoundHandler> DevleaseEngine<H> {
         now_boot: BootTime,
         grace_ttl_ms: u64,
     ) -> FabricResult<(u64, u64)> {
+        let tr = self.begin_gang_topology_change(
+            BTreeSet::from([session_id]),
+            device_id,
+            DeviceDelta::Removed,
+            now_boot,
+            grace_ttl_ms,
+        )?;
+        Ok((tr.arbiter_epoch, tr.topology_seq))
+    }
+
+    /// Announce a change of `device_id` to every rank of a gang. None of them loses the device before all have acknowledged or the grace period has ended.
+    pub fn begin_gang_topology_change(
+        &self,
+        ranks: BTreeSet<[u8; 16]>,
+        device_id: &str,
+        delta: DeviceDelta,
+        now_boot: BootTime,
+        grace_ttl_ms: u64,
+    ) -> FabricResult<TopologyTransition> {
         let tr = {
             let mut arbiter = self
                 .arbiter
                 .lock()
                 .map_err(|_| FabricError::Transport("arbiter lock poisoned".into()))?;
-            arbiter.begin_transition(session_id, device_id, now_boot, grace_ttl_ms)
+            arbiter.begin_transition(ranks, device_id, delta, now_boot, grace_ttl_ms)
         };
+        self.push_topology_changed(&tr)?;
+        Ok(tr)
+    }
+
+    /// Take over as arbiter under `next_epoch`; see [`ArbiterEpochCoordinator::advance_epoch`].
+    pub fn advance_arbiter_epoch(
+        &self,
+        next_epoch: u64,
+        highest_rank_seq: u64,
+        now_boot: BootTime,
+    ) -> FabricResult<Vec<TopologyTransition>> {
+        let reissued = self
+            .arbiter
+            .lock()
+            .map_err(|_| FabricError::Transport("arbiter lock poisoned".into()))?
+            .advance_epoch(next_epoch, highest_rank_seq, now_boot)?;
+        for tr in &reissued {
+            self.push_topology_changed(tr)?;
+        }
+        Ok(reissued)
+    }
+
+    fn push_topology_changed(&self, tr: &TopologyTransition) -> FabricResult<()> {
         let mut sys = self
             .sysfs
             .lock()
             .map_err(|_| FabricError::Transport("sysfs lock poisoned".into()))?;
-        sys.push_event(UdevEvent::TopologyChanged {
-            session_id,
-            arbiter_epoch: tr.arbiter_epoch,
-            topology_seq: tr.topology_seq,
-        });
-        Ok((tr.arbiter_epoch, tr.topology_seq))
+        for session_id in &tr.ranks {
+            sys.push_event(UdevEvent::TopologyChanged {
+                session_id: *session_id,
+                arbiter_epoch: tr.arbiter_epoch,
+                topology_seq: tr.topology_seq,
+                grace_ttl_ms: tr.grace_ttl_ms,
+            });
+        }
+        Ok(())
     }
 
+    /// Record a rank's acknowledgement of `(arbiter_epoch, seq)`; see [`ArbiterEpochCoordinator::ack_topology`].
     pub fn ack_topology(
         &self,
         session_id: [u8; 16],
         device_id: &str,
         arbiter_epoch: u64,
+        seq: u64,
     ) -> FabricResult<()> {
         {
             let mut arbiter = self
                 .arbiter
                 .lock()
                 .map_err(|_| FabricError::Transport("arbiter lock poisoned".into()))?;
-            arbiter.ack_topology(session_id, device_id, arbiter_epoch)?;
+            arbiter.ack_topology(session_id, device_id, arbiter_epoch, seq)?;
         }
         let mut sys = self
             .sysfs
@@ -296,6 +344,7 @@ impl<H: NodeBoundHandler> DevleaseEngine<H> {
         sys.push_event(UdevEvent::TopologyAck {
             session_id,
             arbiter_epoch,
+            topology_seq: seq,
         });
         Ok(())
     }
@@ -422,6 +471,11 @@ impl<H: NodeBoundHandler> RemoteDeviceTransport for DevleaseEngine<H> {
                 .lock()
                 .map_err(|_| FabricError::Transport("arbiter lock poisoned".into()))?;
             arbiter.validate_epoch(arbiter_epoch)?;
+            if arbiter.is_draining(device_id) {
+                return Err(FabricError::InvalidState(format!(
+                    "device '{device_id}' is being removed"
+                )));
+            }
             arbiter.topology_seq()
         };
 
