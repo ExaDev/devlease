@@ -30,6 +30,9 @@ pub mod linux_devices;
 pub mod metal_compute;
 #[forbid(unsafe_code)]
 pub mod node_bound;
+#[cfg(unix)]
+#[forbid(unsafe_code)]
+pub mod pressure;
 #[forbid(unsafe_code)]
 pub mod runtime_sock;
 #[forbid(unsafe_code)]
@@ -362,6 +365,52 @@ impl<H: NodeBoundHandler> DevleaseEngine<H> {
             topology_seq: seq,
         });
         Ok(())
+    }
+
+    /// Change announced as `topology_seq`, while it is in progress.
+    pub fn topology_transition(
+        &self,
+        topology_seq: u64,
+    ) -> FabricResult<Option<TopologyTransition>> {
+        let arbiter = self
+            .arbiter
+            .lock()
+            .map_err(|_| FabricError::Transport("arbiter lock poisoned".into()))?;
+        Ok(arbiter.transition(topology_seq).cloned())
+    }
+
+    /// Whether every removal of `device_id` in progress has been acknowledged by all its ranks or is past its grace period.
+    pub fn may_tear_down(&self, device_id: &str, now_boot: BootTime) -> FabricResult<bool> {
+        let arbiter = self
+            .arbiter
+            .lock()
+            .map_err(|_| FabricError::Transport("arbiter lock poisoned".into()))?;
+        Ok(arbiter.may_tear_down(device_id, now_boot))
+    }
+
+    /// Descriptor of a registered device.
+    ///
+    /// # Errors
+    ///
+    /// [`FabricError::NotFound`] for a device that was not registered.
+    pub fn device(&self, device_id: &str) -> FabricResult<SysfsDescriptor> {
+        let sys = self
+            .sysfs
+            .lock()
+            .map_err(|_| FabricError::Transport("sysfs lock poisoned".into()))?;
+        sys.descriptor(device_id).cloned()
+    }
+
+    /// Stop waiting for ranks that did not acknowledge an addition; see [`ArbiterEpochCoordinator::finish_addition`].
+    pub fn finish_addition(
+        &self,
+        topology_seq: u64,
+        now_boot: BootTime,
+    ) -> FabricResult<BTreeSet<[u8; 16]>> {
+        self.arbiter
+            .lock()
+            .map_err(|_| FabricError::Transport("arbiter lock poisoned".into()))?
+            .finish_addition(topology_seq, now_boot)
     }
 
     /// Execute the 2-phase safe detach at an explicit `BootTime` (blocked before ack or `grace_ttl_ms`).
