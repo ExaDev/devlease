@@ -5,6 +5,7 @@
 //! - 2-phase `arbiter_epoch` `topology_changed` -> `topology_ack` (0 un-acked FD yanks)
 //! - 4-step `resource_yield`/driver-C/R + dormant hold blocking
 //! - Fail-closed pointer-`ioctl` rejection promoting to node-bound `VFIO` evacuation
+//! - Sole GPU dispatch policy: CUDA API remoting, Metal compute RPC, `node-bound` VFIO migration, or an opt-in process sandbox in a trusted `SignedArtifactOnly` pool, and never a bare host
 //! - Live Linux PCI/sysfs/dev scanner, `seccomp_unotify` policy, netlink `KOBJECT_UEVENT`,
 //!   and VFIO / CUDA-ROCm / `virtio-gpu` descriptor builders
 //! - Pure-Rust macOS `ext.apple/metal-objc2`, `ext.apple/mlx`, and `ext.apple/ane` adapters
@@ -13,6 +14,8 @@
 //!   FD handoff plus Windows DirectML descriptor contract
 
 pub mod apple_runtime;
+#[forbid(unsafe_code)]
+pub mod gpu_policy;
 #[forbid(unsafe_code)]
 pub mod linux_devices;
 #[forbid(unsafe_code)]
