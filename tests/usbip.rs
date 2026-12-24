@@ -175,7 +175,11 @@ mod controller {
         ]);
         let controller = VhciController::open_at(dir.path()).unwrap();
         for (speed, port) in [(3, 16), (5, 8)] {
-            let attached = controller.attach(host("1-1", speed), "1-1").unwrap();
+            let stream = host("1-1", speed);
+            let same_socket = stream.try_clone().unwrap();
+            let attached = controller.attach(stream, "1-1").unwrap();
+            assert!(same_socket.nodelay().unwrap());
+            assert!(rustix::net::sockopt::socket_keepalive(&same_socket).unwrap());
             assert_eq!(attached.port(), port);
             let written = attribute(dir.path(), "attach");
             // The second column is this process's descriptor.
