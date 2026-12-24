@@ -44,3 +44,49 @@ jobs:
         run: cargo test --test live_kernel -- --ignored
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo
+
+  guest-kernel:
+    runs-on: ubuntu-latest
+    env:
+      KERNEL_VERSION: "6.18"
+      KERNEL_SHA256: 9106a4605da9e31ff17659d958782b815f9591ab308d03b0ee21aad6c7dced4b
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install the tools of the kernel build
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes bc bison flex libelf-dev
+      - name: Fetch the kernel
+        run: |
+          curl --fail --silent --show-error --location --output linux.tar.xz "https://cdn.kernel.org/pub/linux/kernel/v${KERNEL_VERSION%%.*}.x/linux-${KERNEL_VERSION}.tar.xz"
+          echo "${KERNEL_SHA256}  linux.tar.xz" | sha256sum --check
+          mkdir linux
+          tar --extract --file linux.tar.xz --directory linux --strip-components 1
+        working-directory: ${{ runner.temp }}
+      - name: Apply the patch
+        run: patch --directory "$RUNNER_TEMP/linux" --strip 1 --fuzz 0 < kernel/devtmpfs-placeholder.patch
+      - name: Compile the patched driver into the kernel
+        run: |
+          make tinyconfig
+          scripts/config --enable DEVTMPFS --enable DEVTMPFS_PLACEHOLDER --enable WERROR
+          make olddefconfig
+          grep --line-regexp CONFIG_DEVTMPFS_PLACEHOLDER=y .config
+          make --jobs "$(nproc)" W=1 drivers/base/devtmpfs_placeholder.o
+        working-directory: ${{ runner.temp }}/linux
+      - name: Load the driver into the kernel of the runner
+        run: |
+          mkdir module
+          cp linux/drivers/base/devtmpfs_placeholder.c module/
+          echo 'obj-m := devtmpfs_placeholder.o' > module/Kbuild
+          make -C "/lib/modules/$(uname -r)/build" M="$PWD/module" modules
+          sudo insmod module/devtmpfs_placeholder.ko
+        working-directory: ${{ runner.temp }}
+      - name: Open placeholder nodes on the kernel of the runner
+        run: cargo test --test placeholder -- --include-ignored
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo
+      - name: Check that the driver unloads and left no kernel warning
+        run: |
+          sudo rmmod devtmpfs_placeholder
+          ! sudo dmesg | grep --extended-regexp 'WARNING:|BUG:|Oops'
