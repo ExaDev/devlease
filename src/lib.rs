@@ -462,9 +462,6 @@ impl<H: NodeBoundHandler> DevleaseEngine<H> {
         attachment: DeviceAttachment,
     ) -> FabricResult<()> {
         let pci_bdf = self.device(&attachment.device_id)?.pci_bdf;
-        if self.is_passed_through(session_id, &attachment.device_id)? {
-            return Ok(());
-        }
         if attachment.node_bound {
             self.handler
                 .vfio_hotplug(session_id, &pci_bdf, true)
@@ -496,10 +493,7 @@ impl<H: NodeBoundHandler> DevleaseEngine<H> {
             .map_err(|_| FabricError::Transport("attachments lock poisoned".into()))?
             .insert(
                 (session_id, attachment.device_id.clone()),
-                DeviceAttachment {
-                    node_bound: true,
-                    ..attachment
-                },
+                DeviceAttachment { ..attachment },
             );
         Ok(())
     }
@@ -511,10 +505,7 @@ impl<H: NodeBoundHandler> DevleaseEngine<H> {
         device_id: &str,
     ) -> FabricResult<Option<DeviceAttachment>> {
         if self.is_passed_through(session_id, device_id)? {
-            let pci_bdf = self.device(device_id)?.pci_bdf;
-            self.handler
-                .vfio_hotplug(session_id, &pci_bdf, false)
-                .await?;
+            self.device(device_id)?;
         }
         Ok(self
             .attachments
