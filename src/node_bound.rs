@@ -36,7 +36,7 @@ pub struct NodeBoundMigration {
 
 /// Carry out a [`GpuDispatchPath::NodeBoundVfioMigration`] decision.
 ///
-/// The placeholder stays while the microVM moves, so that a process which opens it then waits as well. It is unlinked just before the device is attached, because `devtmpfs` does not replace a node that exists. A microVM that already runs on the device's host does not move.
+/// The placeholder stays while the microVM moves, so that a process which opens it then waits as well. It is unlinked just before the device is attached, because `devtmpfs` does not replace a node that exists. A microVM that already runs on the device's host does not move. [`DevleaseEngine::record_migrated`](crate::DevleaseEngine::record_migrated) then tells the engine that arbitrates the device, which otherwise never unplugs it.
 ///
 /// # Errors
 ///
