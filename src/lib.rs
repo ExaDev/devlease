@@ -434,25 +434,37 @@ impl<H: NodeBoundHandler> DevleaseEngine<H> {
         ranks: &BTreeSet<[u8; 16]>,
         device_id: &str,
     ) -> FabricResult<bool> {
-        let checkpointable = self.device(device_id)?.metrics.checkpointable;
-        let att = self
-            .attachments
-            .lock()
-            .map_err(|_| FabricError::Transport("attachments lock poisoned".into()))?;
-        Ok(checkpointable
-            && !ranks.iter().any(|rank| {
-                att.get(&(*rank, device_id.to_string()))
-                    .is_some_and(|attachment| attachment.node_bound)
-            }))
+        if !self.device(device_id)?.metrics.checkpointable {
+            return Ok(false);
+        }
+        for rank in ranks {
+            if self.is_passed_through(*rank, device_id)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
-    /// Record an attachment, after plugging in a device that the session gets by passthrough.
+    /// Whether the session has the device by passthrough. Its attachment decides, because a rejected pointer `ioctl` marks the descriptor for later opens only.
+    fn is_passed_through(&self, session_id: [u8; 16], device_id: &str) -> FabricResult<bool> {
+        Ok(self
+            .attachments
+            .lock()
+            .map_err(|_| FabricError::Transport("attachments lock poisoned".into()))?
+            .get(&(session_id, device_id.to_string()))
+            .is_some_and(|attachment| attachment.node_bound))
+    }
+
+    /// Record an attachment, after plugging in a device that the session gets by passthrough. A session that has the device by passthrough already keeps it as it is.
     async fn begin_attachment(
         &self,
         session_id: [u8; 16],
         attachment: DeviceAttachment,
     ) -> FabricResult<()> {
         let pci_bdf = self.device(&attachment.device_id)?.pci_bdf;
+        if self.is_passed_through(session_id, &attachment.device_id)? {
+            return Ok(());
+        }
         if attachment.node_bound {
             self.handler
                 .vfio_hotplug(session_id, &pci_bdf, true)
@@ -493,31 +505,22 @@ impl<H: NodeBoundHandler> DevleaseEngine<H> {
     }
 
     /// Undo [`Self::begin_attachment`] or [`Self::record_migrated`], and return the attachment if there was one.
-    ///
-    /// The attachment decides whether a device has to be unplugged. The descriptor cannot, because a rejected pointer `ioctl` marks it for later opens only.
     async fn end_attachment(
         &self,
         session_id: [u8; 16],
         device_id: &str,
     ) -> FabricResult<Option<DeviceAttachment>> {
-        let key = (session_id, device_id.to_string());
-        let attachment = self
-            .attachments
-            .lock()
-            .map_err(|_| FabricError::Transport("attachments lock poisoned".into()))?
-            .get(&key)
-            .cloned();
-        if attachment.as_ref().is_some_and(|held| held.node_bound) {
+        if self.is_passed_through(session_id, device_id)? {
             let pci_bdf = self.device(device_id)?.pci_bdf;
             self.handler
                 .vfio_hotplug(session_id, &pci_bdf, false)
                 .await?;
         }
-        self.attachments
+        Ok(self
+            .attachments
             .lock()
             .map_err(|_| FabricError::Transport("attachments lock poisoned".into()))?
-            .remove(&key);
-        Ok(attachment)
+            .remove(&(session_id, device_id.to_string())))
     }
 
     /// Execute the 2-phase safe detach at an explicit `BootTime` (blocked before ack or `grace_ttl_ms`). A passed-through device is unplugged from the session.
