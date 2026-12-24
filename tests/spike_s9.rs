@@ -1,7 +1,7 @@
 //! Spike S9 verification suite for `devlease`:
 //! 1. Synthetic `/sys` & `udev`, rename-safe `/dev/*` stubs, 2D/SW & CVM display policy
 //! 2. 2-phase `topology_changed` -> `topology_ack` (0 un-acked FD yanks) & HRW gang coordination
-//! 3. 4-step `resource_yield`/driver-C/R, dormant hold blocking, & fail-closed pointer-`ioctl` VFIO fallback
+//! 3. 4-step `resource_yield`/driver-C/R, dormant hold blocking, & fail-closed pointer-`ioctl` with a node-bound next open
 
 use std::collections::BTreeSet;
 
@@ -171,26 +171,34 @@ async fn spike_s9_four_step_resource_yield_dormant_hold_and_pointer_ioctl_vfio_f
         .await
         .unwrap();
 
-    // Pointer-bearing ioctl fails closed with PointerIoctlFallback and pins session node-bound.
+    // Pointer-bearing ioctl only fails: the session keeps running without the device.
     let err = engine
         .reject_pointer_ioctl_to_node_bound("gpu-a100-0", 0x1234_5678)
         .await
         .unwrap_err();
     assert!(matches!(err, FabricError::PointerIoctlFallback(_)));
-
-    // Held node-bound session blocks Dormant transition until evacuated.
-    assert!(engine
-        .handler()
-        .block_dormant_if_held(session_id)
-        .await
-        .unwrap());
     assert_eq!(
         engine
             .handler()
             .vfio_state(session_id, "0000:41:00.0")
             .unwrap(),
-        Some(true)
+        None
     );
+    assert!(!engine
+        .handler()
+        .block_dormant_if_held(session_id)
+        .await
+        .unwrap());
+
+    // The next open is node-bound, and its session blocks Dormant transition until evacuated.
+    let att = engine.open_stub("gpu-a100-0", 1).await.unwrap();
+    assert!(att.node_bound);
+    engine.attach_remote(session_id, &att).await.unwrap();
+    assert!(engine
+        .handler()
+        .block_dormant_if_held(session_id)
+        .await
+        .unwrap());
 
     let target_host = HostId([0xaa; 32]);
     engine
