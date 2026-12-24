@@ -1,0 +1,154 @@
+Subject: [PATCH] devtmpfs: add nodes whose open() waits for the real device
+
+A device that is passed through to a virtual machine may arrive only after a
+process has opened its node. Trapping the system call with seccomp breaks
+io_uring, which does not go through the trap, and leaves a race on the path
+name.
+
+Let a supervisor make a placeholder node instead. Its open() waits until the
+supervisor has replaced the node, and returns EOPENSTALE. The path is then
+looked up again, as for a stale network file handle, so open(), openat2() and
+io_uring all get the inode of the real device.
+---
+ drivers/base/Kconfig                | 10 ++++
+ drivers/base/Makefile               |  1 +
+ drivers/base/devtmpfs_placeholder.c | 98 +++++++++++++++++++++++++++++++++++++
+ 3 files changed, 109 insertions(+)
+
+diff --git a/drivers/base/Kconfig b/drivers/base/Kconfig
+index 1786d87..0a64073 100644
+--- a/drivers/base/Kconfig
++++ b/drivers/base/Kconfig
+@@ -73,6 +73,16 @@ config DEVTMPFS_SAFE
+ 	  with the PROT_EXEC flag. This can break, for example, non-KMS
+ 	  video drivers.
+ 
++config DEVTMPFS_PLACEHOLDER
++	tristate "Device nodes whose open() waits for the real device"
++	depends on DEVTMPFS
++	help
++	  A supervisor in user space can put a placeholder node where a device
++	  is to be hotplugged. An open() of the node waits until the supervisor
++	  has replaced it, and then opens the real device.
++
++	  If unsure, say N.
++
+ config STANDALONE
+ 	bool "Select only drivers that don't need compile-time external firmware"
+ 	default y
+diff --git a/drivers/base/Makefile b/drivers/base/Makefile
+index 8074a10..271f3c6 100644
+--- a/drivers/base/Makefile
++++ b/drivers/base/Makefile
+@@ -9,6 +9,7 @@ obj-y			:= component.o core.o bus.o dd.o syscore.o \
+ 			   swnode.o faux.o
+ obj-$(CONFIG_AUXILIARY_BUS) += auxiliary.o
+ obj-$(CONFIG_DEVTMPFS)	+= devtmpfs.o
++obj-$(CONFIG_DEVTMPFS_PLACEHOLDER) += devtmpfs_placeholder.o
+ obj-y			+= power/
+ obj-$(CONFIG_ISA_BUS_API)	+= isa.o
+ obj-y				+= firmware_loader/
+diff --git a/drivers/base/devtmpfs_placeholder.c b/drivers/base/devtmpfs_placeholder.c
+new file mode 100644
+index 0000000..d2e95c7
+--- /dev/null
++++ b/drivers/base/devtmpfs_placeholder.c
+@@ -0,0 +1,98 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Device nodes whose open() waits for the real device.
++ *
++ * A supervisor makes a node of this driver where a device is to appear. From
++ * minor 0 it reads the minor of each node that is opened. It replaces the node
++ * and writes the minor back with 0, or with the error that open() returns.
++ */
++#include <linux/bitmap.h>
++#include <linux/fs.h>
++#include <linux/module.h>
++#include <linux/poll.h>
++#include <linux/uaccess.h>
++
++#define MINORS 256
++
++static DECLARE_WAIT_QUEUE_HEAD(waiters);
++static DECLARE_BITMAP(wanted, MINORS);
++static atomic_t rounds[MINORS]; /* answers so far */
++static int results[MINORS]; /* latest answer */
++static int major;
++
++static int placeholder_open(struct inode *inode, struct file *file)
++{
++	unsigned int minor = iminor(inode);
++	int round;
++
++	if (!minor)
++		return capable(CAP_SYS_ADMIN) ? 0 : -EPERM;
++	/* An answer after this read ends the wait; one before it leaves the bit. */
++	round = atomic_read_acquire(&rounds[minor]);
++	set_bit(minor, wanted);
++	wake_up_all(&waiters);
++	if (file->f_flags & O_NONBLOCK) /* io_uring then retries in a worker */
++		return -EAGAIN;
++	if (wait_event_killable(waiters, atomic_read_acquire(&rounds[minor]) != round))
++		return -EINTR;
++	/* do_filp_open() looks the path up again and finds the real device. */
++	return READ_ONCE(results[minor]) ?: -EOPENSTALE;
++}
++
++static ssize_t placeholder_read(struct file *file, char __user *buf, size_t size, loff_t *pos)
++{
++	u32 minor = find_first_bit(wanted, MINORS);
++
++	if (size < sizeof(minor))
++		return -EINVAL;
++	if (minor >= MINORS || !test_and_clear_bit(minor, wanted))
++		return -EAGAIN;
++	return copy_to_user(buf, &minor, sizeof(minor)) ? -EFAULT : sizeof(minor);
++}
++
++static ssize_t placeholder_write(struct file *file, const char __user *buf, size_t size, loff_t *pos)
++{
++	struct { u32 minor; s32 result; } answer;
++
++	if (size != sizeof(answer))
++		return -EINVAL;
++	if (copy_from_user(&answer, buf, sizeof(answer)))
++		return -EFAULT;
++	if (!answer.minor || answer.minor >= MINORS || answer.result > 0 || answer.result < -MAX_ERRNO)
++		return -EINVAL;
++	clear_bit(answer.minor, wanted);
++	WRITE_ONCE(results[answer.minor], answer.result);
++	atomic_fetch_inc_release(&rounds[answer.minor]);
++	wake_up_all(&waiters);
++	return size;
++}
++
++static __poll_t placeholder_poll(struct file *file, poll_table *wait)
++{
++	poll_wait(file, &waiters, wait);
++	return bitmap_empty(wanted, MINORS) ? 0 : EPOLLIN;
++}
++
++static const struct file_operations placeholder_fops = {
++	.owner = THIS_MODULE,
++	.open = placeholder_open,
++	.read = placeholder_read,
++	.write = placeholder_write,
++	.poll = placeholder_poll,
++};
++
++static int __init placeholder_init(void)
++{
++	major = register_chrdev(0, "devtmpfs_placeholder", &placeholder_fops);
++	return min(major, 0);
++}
++module_init(placeholder_init);
++
++static void __exit placeholder_exit(void)
++{
++	unregister_chrdev(major, "devtmpfs_placeholder");
++}
++module_exit(placeholder_exit);
++
++MODULE_DESCRIPTION("Device nodes whose open() waits for the real device");
++MODULE_LICENSE("GPL");

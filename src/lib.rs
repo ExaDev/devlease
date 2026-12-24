@@ -32,6 +32,8 @@ pub mod linux_devices;
 pub mod metal_compute;
 #[forbid(unsafe_code)]
 pub mod node_bound;
+#[forbid(unsafe_code)]
+pub mod placeholder;
 #[cfg(unix)]
 #[forbid(unsafe_code)]
 pub mod pressure;
