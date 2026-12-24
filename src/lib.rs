@@ -19,6 +19,8 @@ pub mod cuda;
 #[allow(unsafe_code)]
 pub mod cuda_driver;
 #[forbid(unsafe_code)]
+pub mod cuse;
+#[forbid(unsafe_code)]
 pub mod gpu_policy;
 #[forbid(unsafe_code)]
 pub mod gpu_rpc;
@@ -39,6 +41,8 @@ pub mod runtime_sock;
 pub mod sysfs_udev;
 #[forbid(unsafe_code)]
 pub mod topology;
+#[forbid(unsafe_code)]
+pub mod usbip;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
