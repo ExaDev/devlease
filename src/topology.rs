@@ -70,6 +70,13 @@ impl TopologyTransition {
     pub fn may_tear_down(&self, now_boot: BootTime) -> bool {
         self.awaiting.is_empty() || self.deadline().is_expired_at(now_boot)
     }
+
+    /// Whether the rank `session_id` loses `device_id` by this change.
+    fn takes_from(&self, session_id: [u8; 16], device_id: &str) -> bool {
+        self.device_id == device_id
+            && self.delta == DeviceDelta::Removed
+            && self.ranks.contains(&session_id)
+    }
 }
 
 /// Fences device topology changes by `(arbiter_epoch, topology_seq)`.
@@ -250,7 +257,32 @@ impl ArbiterEpochCoordinator {
         Ok(silent)
     }
 
-    /// Second phase: take `device_id` from the rank `session_id`.
+    /// Whether [`Self::revoke_after_ack_or_grace`] would succeed, without a change.
+    ///
+    /// # Errors
+    ///
+    /// [`FabricError::InvalidState`] while a rank has still to acknowledge the removal and its grace period is running.
+    pub fn check_revocable(
+        &self,
+        session_id: [u8; 16],
+        device_id: &str,
+        now_boot: BootTime,
+    ) -> FabricResult<()> {
+        if let Some(tr) = self
+            .transitions
+            .values()
+            .find(|tr| tr.takes_from(session_id, device_id) && !tr.may_tear_down(now_boot))
+        {
+            return Err(FabricError::InvalidState(format!(
+                "refusing to take device '{device_id}' from a rank: {} ranks have not acknowledged and the grace period runs until {} ms",
+                tr.awaiting.len(),
+                tr.deadline().as_millis()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Second phase: record that the rank `session_id` no longer has `device_id`.
     ///
     /// A rank that detaches of its own accord, with no removal announced to it, needs no acknowledgement.
     ///
@@ -263,24 +295,9 @@ impl ArbiterEpochCoordinator {
         device_id: &str,
         now_boot: BootTime,
     ) -> FabricResult<()> {
-        let concerns = |tr: &TopologyTransition| {
-            tr.device_id == device_id
-                && tr.delta == DeviceDelta::Removed
-                && tr.ranks.contains(&session_id)
-        };
-        if let Some(tr) = self
-            .transitions
-            .values()
-            .find(|tr| concerns(tr) && !tr.may_tear_down(now_boot))
-        {
-            return Err(FabricError::InvalidState(format!(
-                "refusing to take device '{device_id}' from a rank: {} ranks have not acknowledged and the grace period runs until {} ms",
-                tr.awaiting.len(),
-                tr.deadline().as_millis()
-            )));
-        }
+        self.check_revocable(session_id, device_id, now_boot)?;
         self.transitions.retain(|_, tr| {
-            if concerns(tr) {
+            if tr.takes_from(session_id, device_id) {
                 tr.revoked.insert(session_id);
             }
             tr.revoked != tr.ranks

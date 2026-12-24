@@ -3,6 +3,7 @@
 #![cfg(unix)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::io::{Cursor, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -20,7 +21,8 @@ use ed25519_dalek::SigningKey;
 use fabric_schema::clock::BootTime;
 use fabric_schema::cose::CoseSign1Envelope;
 use fabric_schema::identity::HostId;
-use fabric_traits::{FabricError, RemoteDeviceTransport};
+use fabric_schema::lease::Digest32;
+use fabric_traits::{FabricError, NodeBoundHandler, RemoteDeviceTransport};
 
 const DEVICE: &str = "gpu-0";
 const BDF: &str = "0000:01:00.0";
@@ -51,7 +53,12 @@ fn signer() -> ArbiterSigner {
 }
 
 impl Fixture {
-    fn new(checkpointable: bool) -> Self {
+    /// A device that a rank gets by passthrough.
+    fn new() -> Self {
+        Self::with_device(true, true)
+    }
+
+    fn with_device(checkpointable: bool, node_bound: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let engine = Arc::new(DevleaseEngine::new(LocalNodeBoundHandler::default()));
         engine
@@ -64,7 +71,7 @@ impl Fixture {
                 sriov_slices: 0,
                 hw_cc_gpu: false,
                 checkpointable,
-                node_bound: true,
+                node_bound,
                 pointer_ioctls: BTreeSet::new(),
             })
             .unwrap();
@@ -81,10 +88,7 @@ impl Fixture {
     }
 
     fn attach(&self, rank: RankId) {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
+        block_on(async {
             let stub = self.engine.open_stub(DEVICE, 1).await.unwrap();
             self.engine.attach_remote(rank, &stub).await.unwrap();
         });
@@ -93,6 +97,17 @@ impl Fixture {
     fn has_device(&self, rank: RankId) -> bool {
         self.engine.handler().vfio_state(rank, BDF).unwrap() == Some(true)
     }
+
+    fn may_go_dormant(&self, rank: RankId) -> bool {
+        !block_on(self.engine.handler().block_dormant_if_held(rank)).unwrap()
+    }
+}
+
+fn block_on<T>(future: impl Future<Output = T>) -> T {
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(future)
 }
 
 fn socket(dir: &tempfile::TempDir) -> PathBuf {
@@ -116,7 +131,7 @@ fn change(client: &mut PressureClient) -> TopologyChange {
 
 #[test]
 fn a_hot_added_device_is_announced_and_acknowledged_by_every_rank() {
-    let fixture = Fixture::new(true);
+    let fixture = Fixture::new();
     let (a, b) = (fixture.client(A), fixture.client(B));
     let outcome = thread::scope(|scope| {
         for mut client in [a, b] {
@@ -146,7 +161,7 @@ fn a_hot_added_device_is_announced_and_acknowledged_by_every_rank() {
 
 #[test]
 fn a_hot_add_ends_with_the_ranks_that_stayed_silent() {
-    let fixture = Fixture::new(true);
+    let fixture = Fixture::new();
     let _reads_nothing = fixture.client(A);
     assert_eq!(
         fixture.hub.hot_add(ranks(), DEVICE, SHORT_MS).unwrap(),
@@ -157,12 +172,12 @@ fn a_hot_add_ends_with_the_ranks_that_stayed_silent() {
 
 #[test]
 fn no_rank_loses_the_device_before_the_last_acknowledgement() {
-    let fixture = Fixture::new(true);
+    let fixture = Fixture::new();
     fixture.attach(A);
     fixture.attach(B);
     let (mut a, mut b) = (fixture.client(A), fixture.client(B));
     thread::scope(|scope| {
-        let drain = scope.spawn(|| fixture.hub.drain(ranks(), DEVICE, AMPLE_MS).unwrap());
+        let drain = scope.spawn(|| block_on(fixture.hub.drain(ranks(), DEVICE, AMPLE_MS)).unwrap());
         let for_a = change(&mut a);
         let for_b = change(&mut b);
         assert_eq!(for_a, for_b);
@@ -189,12 +204,15 @@ fn no_rank_loses_the_device_before_the_last_acknowledgement() {
         );
         assert!(!drain.is_finished());
         assert!(matches!(
-            fixture.hub.complete_drain(&ranks(), DEVICE),
+            block_on(fixture.hub.complete_drain(&ranks(), DEVICE)),
             Err(FabricError::InvalidState(_))
         ));
+        assert!(fixture.has_device(A) && fixture.has_device(B));
         b.acknowledge(&for_b).unwrap();
         assert_eq!(drain.join().unwrap(), BarrierOutcome::Acknowledged);
     });
+    assert!(!fixture.has_device(A) && !fixture.has_device(B));
+    assert!(fixture.may_go_dormant(A) && fixture.may_go_dormant(B));
     for client in [&mut a, &mut b] {
         assert_eq!(
             event(client),
@@ -206,8 +224,24 @@ fn no_rank_loses_the_device_before_the_last_acknowledgement() {
 }
 
 #[test]
+fn a_drain_leaves_its_executor_free_while_it_waits() {
+    let fixture = Fixture::new();
+    let mut a = fixture.client(A);
+    let (outcome, ()) = block_on(async {
+        tokio::join!(
+            fixture.hub.drain(BTreeSet::from([A]), DEVICE, AMPLE_MS),
+            async {
+                let change = change(&mut a);
+                a.acknowledge(&change).unwrap();
+            }
+        )
+    });
+    assert_eq!(outcome.unwrap(), BarrierOutcome::Acknowledged);
+}
+
+#[test]
 fn an_acknowledgement_counts_only_for_the_current_epoch_and_seq() {
-    let fixture = Fixture::new(true);
+    let fixture = Fixture::new();
     let mut a = fixture.client(A);
     let first = fixture
         .engine
@@ -255,7 +289,7 @@ fn an_acknowledgement_counts_only_for_the_current_epoch_and_seq() {
 
 #[test]
 fn a_new_arbiter_learns_the_highest_seq_of_its_ranks() {
-    let fixture = Fixture::new(true);
+    let fixture = Fixture::new();
     let _a = fixture.client(A);
     let _b =
         PressureClient::connect(&fixture.socket(), B, key(1).verifying_key(), (4, 77)).unwrap();
@@ -264,14 +298,11 @@ fn a_new_arbiter_learns_the_highest_seq_of_its_ranks() {
 }
 
 #[test]
-fn after_the_grace_period_a_checkpointable_device_is_checkpointed_first() {
-    let fixture = Fixture::new(true);
+fn after_the_grace_period_a_checkpointable_device_is_yielded_in_four_steps() {
+    let fixture = Fixture::with_device(true, false);
     fixture.attach(A);
     fixture.attach(B);
     let mut a = fixture.client(A);
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap();
 
     thread::scope(|scope| {
         scope.spawn(|| {
@@ -280,23 +311,20 @@ fn after_the_grace_period_a_checkpointable_device_is_checkpointed_first() {
         });
         // On a busy machine the acknowledgement of the first rank can be late as well.
         assert!(matches!(
-            fixture.hub.drain(ranks(), DEVICE, SHORT_MS).unwrap(),
+            block_on(fixture.hub.drain(ranks(), DEVICE, SHORT_MS)).unwrap(),
             BarrierOutcome::GraceExpired { silent } if silent.contains(&B)
         ));
     });
-    assert!(fixture.has_device(A) && fixture.has_device(B));
+    assert!(fixture.engine.handler().yield_events().unwrap().is_empty());
 
-    let reclaim = runtime
-        .block_on(fixture.hub.reclaim(&ranks(), DEVICE))
-        .unwrap();
-    let digest = runtime
-        .block_on(fixture.engine.checkpoint_device_state(DEVICE))
-        .unwrap();
+    // Device id, PCI address and 1 GiB as a little-endian `u64`.
+    let digest = Digest32(
+        *blake3::hash(b"fabric/devlease/driver-crgpu-00000:01:00.0\0\0\0\x40\0\0\0\0").as_bytes(),
+    );
     assert_eq!(
-        reclaim,
+        block_on(fixture.hub.reclaim(&ranks(), DEVICE)).unwrap(),
         Reclaim::DriverCheckpoint(BTreeMap::from([(A, digest), (B, digest)]))
     );
-    assert!(!fixture.has_device(A) && !fixture.has_device(B));
     let phases: Vec<String> = fixture
         .engine
         .handler()
@@ -305,8 +333,13 @@ fn after_the_grace_period_a_checkpointable_device_is_checkpointed_first() {
         .into_iter()
         .map(|(_, phase)| phase)
         .collect();
-    assert_eq!(phases[1], "driver-checkpoint");
-    assert_eq!(phases[2], "detach-and-rebind");
+    let of_one_rank = [
+        "pause-and-drain-queues",
+        "driver-checkpoint",
+        "detach-and-rebind",
+        "resume-or-reattach",
+    ];
+    assert_eq!(phases, [of_one_rank, of_one_rank].concat());
     assert_eq!(
         event(&mut a),
         PressureEvent::DeviceRemoved {
@@ -316,48 +349,45 @@ fn after_the_grace_period_a_checkpointable_device_is_checkpointed_first() {
 }
 
 #[test]
-fn a_device_without_checkpoints_stays_until_its_workloads_are_terminated() {
-    let fixture = Fixture::new(false);
-    fixture.attach(A);
-    let only_a = BTreeSet::from([A]);
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap();
-    assert_eq!(
-        fixture.hub.drain(only_a.clone(), DEVICE, SHORT_MS).unwrap(),
-        BarrierOutcome::GraceExpired {
-            silent: only_a.clone()
-        }
-    );
-    assert_eq!(
-        runtime
-            .block_on(fixture.hub.reclaim(&only_a, DEVICE))
-            .unwrap(),
-        Reclaim::TerminateAndRequeue
-    );
-    assert!(fixture.has_device(A));
-    fixture.hub.complete_drain(&only_a, DEVICE).unwrap();
+fn a_group_that_the_host_cannot_checkpoint_keeps_its_device_until_it_is_terminated() {
+    // The state of a passed-through device is out of the host's sight, whatever the device itself could do.
+    for (checkpointable, passthrough) in [(true, true), (false, true), (false, false)] {
+        let fixture = Fixture::with_device(checkpointable, passthrough);
+        fixture.attach(A);
+        let only_a = BTreeSet::from([A]);
+        assert_eq!(
+            block_on(fixture.hub.drain(only_a.clone(), DEVICE, SHORT_MS)).unwrap(),
+            BarrierOutcome::GraceExpired {
+                silent: only_a.clone()
+            }
+        );
+        assert_eq!(
+            block_on(fixture.hub.reclaim(&only_a, DEVICE)).unwrap(),
+            Reclaim::TerminateAndRequeue
+        );
+        assert_eq!(fixture.has_device(A), passthrough);
+        assert_eq!(fixture.may_go_dormant(A), !passthrough);
+        block_on(fixture.hub.complete_drain(&only_a, DEVICE)).unwrap();
+        assert!(!fixture.has_device(A) && fixture.may_go_dormant(A));
+    }
 }
 
 #[test]
 fn a_device_is_not_reclaimed_while_a_rank_may_still_acknowledge() {
-    let fixture = Fixture::new(true);
+    let fixture = Fixture::new();
     fixture
         .engine
         .begin_topology_change(A, DEVICE, BootTime::now(), AMPLE_MS)
         .unwrap();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap();
     assert!(matches!(
-        runtime.block_on(fixture.hub.reclaim(&BTreeSet::from([A]), DEVICE)),
+        block_on(fixture.hub.reclaim(&BTreeSet::from([A]), DEVICE)),
         Err(FabricError::InvalidState(_))
     ));
 }
 
 #[test]
 fn a_rank_can_yield_a_device_of_its_own_accord() {
-    let fixture = Fixture::new(true);
+    let fixture = Fixture::new();
     let mut a = fixture.client(A);
     thread::scope(|scope| {
         scope.spawn(|| {
@@ -469,7 +499,7 @@ fn a_rank_accepts_only_newer_changes_that_its_arbiter_signed() {
 
 #[test]
 fn one_rank_has_one_subscription() {
-    let fixture = Fixture::new(true);
+    let fixture = Fixture::new();
     let first = fixture.client(A);
     let second = PressureClient::connect(&fixture.socket(), A, key(1).verifying_key(), (0, 0));
     assert!(matches!(second, Err(FabricError::Transport(_))));
@@ -482,7 +512,7 @@ fn one_rank_has_one_subscription() {
 
 #[test]
 fn a_connection_that_breaks_the_protocol_is_closed() {
-    let fixture = Fixture::new(true);
+    let fixture = Fixture::new();
     let oversized = u32::try_from(MAX_FRAME_BYTES + 1).unwrap().to_be_bytes();
     let unsubscribed = framed(&PressureMessage::TopologyAck {
         arbiter_epoch: 1,
@@ -497,7 +527,7 @@ fn a_connection_that_breaks_the_protocol_is_closed() {
 
 #[test]
 fn a_socket_has_one_hub_and_a_dead_one_is_replaced() {
-    let fixture = Fixture::new(true);
+    let fixture = Fixture::new();
     let bind = |path: &Path| PressureHub::bind(path, Arc::clone(&fixture.engine), signer());
     assert!(matches!(
         bind(&fixture.socket()),

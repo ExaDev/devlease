@@ -22,6 +22,7 @@ use fabric_schema::identity::HostId;
 use fabric_schema::lease::Digest32;
 use fabric_traits::{FabricError, FabricResult, NodeBoundHandler};
 use minicbor::{Decode, Encode};
+use tokio::sync::oneshot;
 
 use crate::topology::{DeviceDelta, TopologyTransition};
 use crate::DevleaseEngine;
@@ -165,9 +166,9 @@ pub enum BarrierOutcome {
 /// How a device was taken from a group whose grace period had ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reclaim {
-    /// The driver state of each rank was checkpointed before the device went away.
+    /// Each rank went through [`DevleaseEngine::run_four_step_yield_cr`], which returned this digest, and the device is gone.
     DriverCheckpoint(BTreeMap<RankId, Digest32>),
-    /// The device cannot be checkpointed, and every rank still holds it. The caller terminates and requeues the workloads, then calls [`PressureHub::complete_drain`].
+    /// The device cannot be checkpointed or a rank has it by passthrough, and every rank still holds it. The caller terminates and requeues the workloads, then calls [`PressureHub::complete_drain`].
     TerminateAndRequeue,
 }
 
@@ -219,6 +220,24 @@ impl<H: NodeBoundHandler> Shared<H> {
                 .map_err(|_| FabricError::Transport("subscribers lock poisoned".into()))?
                 .0;
         }
+    }
+
+    /// See [`PressureHub::await_acks`].
+    fn await_acks(&self, transition: &TopologyTransition) -> FabricResult<BarrierOutcome> {
+        let engine = &self.engine;
+        let silent = || -> FabricResult<BTreeSet<RankId>> {
+            // A finished transition awaits nobody.
+            Ok(engine
+                .topology_transition(transition.topology_seq)?
+                .map_or_else(BTreeSet::new, |tr| tr.awaiting))
+        };
+        let acknowledged = self.wait_until(transition.deadline(), |_| {
+            Ok(silent()?.is_empty().then_some(()))
+        })?;
+        Ok(match acknowledged {
+            Some(()) => BarrierOutcome::Acknowledged,
+            None => BarrierOutcome::GraceExpired { silent: silent()? },
+        })
     }
 
     /// Serve one connection until it ends.
@@ -445,12 +464,12 @@ impl<H: NodeBoundHandler + 'static> PressureHub<H> {
 
     /// Ask `ranks` to let go of a device, and take it away once all have acknowledged.
     ///
-    /// After [`BarrierOutcome::GraceExpired`] every rank still has the device, and the caller goes on with [`Self::reclaim`].
+    /// After [`BarrierOutcome::GraceExpired`] every rank still has the device, and the caller goes on with [`Self::reclaim`]. The acknowledgements are awaited on a thread of their own, so the executor of the future stays free.
     ///
     /// # Errors
     ///
-    /// [`FabricError::NotFound`] for a device that the engine does not know.
-    pub fn drain(
+    /// [`FabricError::NotFound`] for a device that the engine does not know, and the errors of [`Self::complete_drain`].
+    pub async fn drain(
         &self,
         ranks: BTreeSet<RankId>,
         device_id: &str,
@@ -465,9 +484,21 @@ impl<H: NodeBoundHandler + 'static> PressureHub<H> {
             grace_ttl_ms,
         )?;
         self.announce(&transition)?;
-        let outcome = self.await_acks(&transition)?;
+        let (sender, receiver) = oneshot::channel();
+        let shared = Arc::clone(&self.shared);
+        let awaited = transition.clone();
+        thread::Builder::new()
+            .name("pressure-drain".into())
+            .spawn(move || {
+                // Without a receiver the drain was abandoned, and nobody asks for the outcome.
+                let _ = sender.send(shared.await_acks(&awaited));
+            })
+            .map_err(|err| io_error(&err))?;
+        let outcome = receiver
+            .await
+            .map_err(|_| FabricError::Transport("the wait for a drain panicked".into()))??;
         if outcome == BarrierOutcome::Acknowledged {
-            self.complete_drain(&transition.ranks, device_id)?;
+            self.complete_drain(&transition.ranks, device_id).await?;
         }
         Ok(outcome)
     }
@@ -503,36 +534,30 @@ impl<H: NodeBoundHandler + 'static> PressureHub<H> {
 
     /// Wait until every rank has acknowledged `transition` or its grace period ends.
     pub fn await_acks(&self, transition: &TopologyTransition) -> FabricResult<BarrierOutcome> {
-        let engine = &self.shared.engine;
-        let silent = || -> FabricResult<BTreeSet<RankId>> {
-            // A finished transition awaits nobody.
-            Ok(engine
-                .topology_transition(transition.topology_seq)?
-                .map_or_else(BTreeSet::new, |tr| tr.awaiting))
-        };
-        let acknowledged = self.shared.wait_until(transition.deadline(), |_| {
-            Ok(silent()?.is_empty().then_some(()))
-        })?;
-        Ok(match acknowledged {
-            Some(()) => BarrierOutcome::Acknowledged,
-            None => BarrierOutcome::GraceExpired { silent: silent()? },
-        })
+        self.shared.await_acks(transition)
     }
 
     /// Second phase of a removal: take the device from each rank and tell it.
     ///
     /// # Errors
     ///
-    /// [`FabricError::InvalidState`] while a rank may still acknowledge the removal. No rank has then lost the device.
-    pub fn complete_drain(&self, ranks: &BTreeSet<RankId>, device_id: &str) -> FabricResult<()> {
+    /// [`FabricError::InvalidState`] while a rank may still acknowledge the removal. No rank has then lost the device. The error of the [`NodeBoundHandler`] when it could not unplug the device from a rank. No rank is then told, and the call can be repeated with the same ranks.
+    pub async fn complete_drain(
+        &self,
+        ranks: &BTreeSet<RankId>,
+        device_id: &str,
+    ) -> FabricResult<()> {
         let now = BootTime::now();
         for rank in ranks {
-            self.shared.engine.detach_at_boot(*rank, device_id, now)?;
+            self.shared
+                .engine
+                .detach_at_boot(*rank, device_id, now)
+                .await?;
         }
         let event = PressureMessage::UdevRemove {
             device_id: device_id.into(),
         };
-        let deadline = now.saturating_add_ms(NOTICE_TIMEOUT_MS);
+        let deadline = BootTime::now().saturating_add_ms(NOTICE_TIMEOUT_MS);
         let mut subscribers = self.shared.subscribers()?;
         for rank in ranks {
             self.shared.send(&mut subscribers, rank, &event, deadline);
@@ -585,11 +610,11 @@ impl<H: NodeBoundHandler + 'static> PressureHub<H> {
         Ok(answer.flatten())
     }
 
-    /// Take a device from a group that did not acknowledge in time: checkpoint its driver state for every rank, or leave it in place when the device cannot be checkpointed.
+    /// Take a device from a group that did not acknowledge in time: lead every rank through the four-step yield, or leave the device in place when [`DevleaseEngine::can_checkpoint`] says no.
     ///
     /// # Errors
     ///
-    /// [`FabricError::InvalidState`] while the grace period is running, and the error of a checkpoint that failed.
+    /// [`FabricError::InvalidState`] while the grace period is running, and the error of a step that failed.
     pub async fn reclaim(
         &self,
         ranks: &BTreeSet<RankId>,
@@ -604,7 +629,7 @@ impl<H: NodeBoundHandler + 'static> PressureHub<H> {
                 "ranks may still acknowledge the removal of '{device_id}'"
             )));
         }
-        if !self.shared.engine.device(device_id)?.metrics.checkpointable {
+        if !self.shared.engine.can_checkpoint(ranks, device_id)? {
             return Ok(Reclaim::TerminateAndRequeue);
         }
         let mut checkpoints = BTreeMap::new();
@@ -616,7 +641,7 @@ impl<H: NodeBoundHandler + 'static> PressureHub<H> {
                 .await?;
             checkpoints.insert(*rank, digest);
         }
-        self.complete_drain(ranks, device_id)?;
+        self.complete_drain(ranks, device_id).await?;
         Ok(Reclaim::DriverCheckpoint(checkpoints))
     }
 }
