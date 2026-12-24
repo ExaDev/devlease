@@ -21,6 +21,8 @@ pub mod gpu_sandbox;
 #[forbid(unsafe_code)]
 pub mod linux_devices;
 #[forbid(unsafe_code)]
+pub mod node_bound;
+#[forbid(unsafe_code)]
 pub mod runtime_sock;
 #[forbid(unsafe_code)]
 pub mod sysfs_udev;
