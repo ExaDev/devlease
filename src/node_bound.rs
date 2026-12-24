@@ -36,11 +36,11 @@ pub struct NodeBoundMigration {
 
 /// Carry out a [`GpuDispatchPath::NodeBoundVfioMigration`] decision.
 ///
-/// The placeholder is unlinked before the device is attached, because `devtmpfs` does not replace a node that exists. A microVM that already runs on the device's host does not move.
+/// The placeholder stays while the microVM moves, so that a process which opens it then waits as well. It is unlinked just before the device is attached, because `devtmpfs` does not replace a node that exists. A microVM that already runs on the device's host does not move.
 ///
 /// # Errors
 ///
-/// [`FabricError::Denied`] when `decision` does not grant this path; nothing has then happened. Otherwise the error of the step that failed, after the blocked openers were released with [`PlaceholderRelease::Failed`]. A microVM that moved before the failure stays on the device's host, and its session keeps running without the device.
+/// [`FabricError::Denied`] when `decision` does not grant this path; nothing has then happened. Otherwise the error of the step that failed, after the blocked openers were released with [`PlaceholderRelease::Failed`]. A microVM that moved before the failure stays on the device's host, and its session keeps running without the device. The placeholder is still in place unless the attachment itself failed.
 pub async fn migrate_node_bound(
     handler: &impl NodeBoundHandler,
     placeholder: &impl DevicePlaceholder,
@@ -76,12 +76,12 @@ async fn attach(
     migration: &NodeBoundMigration,
     device_host: HostId,
 ) -> FabricResult<()> {
-    placeholder.unlink().await?;
     if device_host != migration.session_host {
         handler
             .evacuate_to_host(migration.session_id, device_host)
             .await?;
     }
+    placeholder.unlink().await?;
     handler
         .vfio_hotplug(migration.session_id, &migration.pci_bdf, true)
         .await
