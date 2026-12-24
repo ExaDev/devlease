@@ -36,3 +36,11 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      - name: Load the kernel modules of the device datapaths
+        if: runner.os == 'Linux'
+        run: sudo modprobe --all cuse vhci-hcd
+      - name: Test the device datapaths on the kernel of the runner
+        if: runner.os == 'Linux'
+        run: cargo test --test live_kernel -- --ignored
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo
