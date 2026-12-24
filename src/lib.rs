@@ -15,6 +15,10 @@
 
 pub mod apple_runtime;
 #[forbid(unsafe_code)]
+pub mod cuda;
+#[allow(unsafe_code)]
+pub mod cuda_driver;
+#[forbid(unsafe_code)]
 pub mod gpu_policy;
 #[forbid(unsafe_code)]
 pub mod gpu_sandbox;
