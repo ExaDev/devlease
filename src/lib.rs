@@ -685,6 +685,11 @@ impl<H: NodeBoundHandler> RemoteDeviceTransport for DevleaseEngine<H> {
         )))
     }
 
+    /// Digest of the device id, PCI address and memory size, which names the device in a checkpoint. It covers no driver state: saving that is up to the daemon that holds the driver contexts.
+    ///
+    /// # Errors
+    ///
+    /// [`FabricError::HeldNodeBound`] for a device that is not checkpointable, and [`FabricError::NotFound`] for one that was not registered.
     async fn checkpoint_device_state(&self, device_id: &str) -> FabricResult<Digest32> {
         let desc = {
             let sys = self

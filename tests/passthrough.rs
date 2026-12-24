@@ -1,6 +1,6 @@
 //! When a session gets a device by VFIO passthrough, and when it loses it again.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use async_trait::async_trait;
@@ -8,6 +8,7 @@ use devlease::sysfs_udev::{DisplayMode, UdevEvent};
 use devlease::{DevleaseEngine, LocalNodeBoundHandler, RegisteredDeviceSpec};
 use fabric_schema::clock::BootTime;
 use fabric_schema::identity::HostId;
+use fabric_schema::lease::Digest32;
 use fabric_traits::{FabricError, FabricResult, NodeBoundHandler, RemoteDeviceTransport};
 
 const DEVICE: &str = "gpu-0";
@@ -209,4 +210,47 @@ async fn a_session_stays_held_while_it_has_another_device() {
             "after {device_id}"
         );
     }
+}
+
+#[tokio::test]
+async fn the_checkpoint_digest_names_the_device() {
+    let engine = DevleaseEngine::new(LocalNodeBoundHandler::default());
+    // The last bytes are the device memory as a little-endian `u64`.
+    let devices: [(&str, &str, u64, &[u8]); 4] = [
+        (
+            "gpu-0",
+            "0000:01:00.0",
+            1 << 30,
+            b"gpu-00000:01:00.0\0\0\0\x40\0\0\0\0",
+        ),
+        (
+            "gpu-1",
+            "0000:01:00.0",
+            1 << 30,
+            b"gpu-10000:01:00.0\0\0\0\x40\0\0\0\0",
+        ),
+        (
+            "gpu-2",
+            "0000:02:00.0",
+            1 << 30,
+            b"gpu-20000:02:00.0\0\0\0\x40\0\0\0\0",
+        ),
+        (
+            "gpu-3",
+            "0000:02:00.0",
+            1 << 31,
+            b"gpu-30000:02:00.0\0\0\0\x80\0\0\0\0",
+        ),
+    ];
+    let mut digests = BTreeMap::new();
+    for (device_id, bdf, vram_bytes, fields) in devices {
+        engine
+            .register_device(spec(device_id, bdf, vram_bytes, false))
+            .unwrap();
+        let expected = blake3::hash(&[b"fabric/devlease/driver-cr".as_slice(), fields].concat());
+        let digest = engine.checkpoint_device_state(device_id).await.unwrap();
+        assert_eq!(digest, Digest32(*expected.as_bytes()), "{device_id}");
+        digests.insert(digest.0, device_id);
+    }
+    assert_eq!(digests.len(), devices.len());
 }
