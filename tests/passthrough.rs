@@ -125,6 +125,23 @@ async fn a_detached_session_loses_a_passed_through_device_once() {
 }
 
 #[tokio::test]
+async fn a_session_gets_a_passed_through_device_once_and_no_older_open_hides_it() {
+    let engine = engine(false);
+    let older = engine.open_stub(DEVICE, 1).await.unwrap();
+    engine
+        .reject_pointer_ioctl_to_node_bound(DEVICE, POINTER_IOCTL)
+        .await
+        .unwrap_err();
+    let newer = engine.open_stub(DEVICE, 1).await.unwrap();
+    for stub in [&newer, &newer, &older] {
+        engine.attach_remote(SESSION, stub).await.unwrap();
+    }
+    assert_eq!(engine.handler().hotplugs(), [ATTACH]);
+    engine.detach(SESSION, DEVICE).await.unwrap();
+    assert_eq!(engine.handler().hotplugs(), [ATTACH, DETACH]);
+}
+
+#[tokio::test]
 async fn a_device_that_a_migration_plugged_in_is_unplugged_like_any_other() {
     let engine = engine(false);
     let stub = engine.open_stub(DEVICE, 1).await.unwrap();
