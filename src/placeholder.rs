@@ -102,7 +102,7 @@ mod driver {
             })
         }
 
-        /// Wait until a process opens a placeholder, and return the minor of that node, or `None` after `timeout`. A node that is opened again before its release may be returned again.
+        /// Wait until a process opens a placeholder, and return the minor of that node, or `None` after `timeout` or a signal. A node that is opened again before its release may be returned again.
         ///
         /// # Errors
         ///
@@ -112,8 +112,11 @@ mod driver {
                 |err: Errno| FabricError::Transport(format!("{PLACEHOLDER_DRIVER}: {err}"));
             let timeout = Timespec::try_from(timeout).map_err(|_| failed(Errno::INVAL))?;
             let mut ready = [PollFd::new(&*self.control, PollFlags::IN)];
-            if poll(&mut ready, Some(&timeout)).map_err(failed)? == 0 {
-                return Ok(None);
+            match poll(&mut ready, Some(&timeout)) {
+                // A signal ends the wait early, and the caller waits again as after a timeout.
+                Ok(0) | Err(Errno::INTR) => return Ok(None),
+                Ok(_) => {}
+                Err(err) => return Err(failed(err)),
             }
             let mut minor = [0; 4];
             match rustix::io::read(&*self.control, &mut minor) {
