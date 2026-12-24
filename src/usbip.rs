@@ -211,14 +211,22 @@ mod controller {
     use std::net::TcpStream;
     use std::os::fd::AsRawFd;
     use std::path::{Path, PathBuf};
+    use std::time::Duration;
 
     use fabric_traits::{FabricError, FabricResult};
     use rustix::io::Errno;
+    use rustix::net::sockopt;
 
     use super::{import, parse_vhci_status, ImportedDevice, VhciPort, VhciPortState};
 
     /// First controller of `vhci-hcd`, which has the attributes for all of them.
     pub const VHCI_SYSFS_PATH: &str = "/sys/devices/platform/vhci_hcd.0";
+
+    /// Silence on a connection after which the kernel asks whether the host is still there.
+    const KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
+    const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+    /// Unanswered questions after which the kernel detaches the device.
+    const KEEPALIVE_PROBES: u32 = 3;
 
     /// Attributes of the kernel's virtual USB host controller.
     #[derive(Debug, Clone)]
@@ -288,9 +296,8 @@ mod controller {
         ///
         /// The errors of [`import`], [`FabricError::InvalidState`] when no port for the device's speed is free, and [`FabricError::Transport`] when the kernel refuses the connection.
         pub fn attach(&self, mut stream: TcpStream, bus_id: &str) -> FabricResult<VhciAttachment> {
-            stream
-                .set_nodelay(true)
-                .map_err(|err| FabricError::Transport(format!("USB/IP: {err}")))?;
+            configure(&stream)
+                .map_err(|err| FabricError::Transport(format!("USB/IP connection: {err}")))?;
             let device = import(&mut stream, bus_id)?;
             let hub = device.speed.hub();
             for port in self.ports()? {
@@ -355,6 +362,16 @@ mod controller {
                 .write("detach", &self.port.to_string())
                 .map_err(|err| attribute_error("write", "detach", &err))
         }
+    }
+
+    /// The kernel keeps these options after it has taken the connection. A host that vanished would otherwise hold its port for ever.
+    fn configure(stream: &TcpStream) -> io::Result<()> {
+        stream.set_nodelay(true)?;
+        sockopt::set_socket_keepalive(stream, true)?;
+        sockopt::set_tcp_keepidle(stream, KEEPALIVE_IDLE)?;
+        sockopt::set_tcp_keepintvl(stream, KEEPALIVE_INTERVAL)?;
+        sockopt::set_tcp_keepcnt(stream, KEEPALIVE_PROBES)?;
+        Ok(())
     }
 
     fn attribute_error(action: &str, name: &str, err: &io::Error) -> FabricError {
