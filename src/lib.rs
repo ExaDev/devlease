@@ -21,6 +21,8 @@ pub mod cuda_driver;
 #[forbid(unsafe_code)]
 pub mod gpu_policy;
 #[forbid(unsafe_code)]
+pub mod gpu_rpc;
+#[forbid(unsafe_code)]
 pub mod gpu_sandbox;
 #[forbid(unsafe_code)]
 pub mod linux_devices;
