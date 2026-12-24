@@ -83,10 +83,13 @@ pub enum UdevEvent {
         session_id: [u8; 16],
         arbiter_epoch: u64,
         topology_seq: u64,
+        /// Time the ranks have to acknowledge, counted by each receiver on its own `CLOCK_BOOTTIME`.
+        grace_ttl_ms: u64,
     },
     TopologyAck {
         session_id: [u8; 16],
         arbiter_epoch: u64,
+        topology_seq: u64,
     },
 }
 

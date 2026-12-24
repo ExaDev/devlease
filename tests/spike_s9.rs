@@ -86,15 +86,15 @@ async fn spike_s9_two_phase_topology_ack_zero_unacked_yanks_and_malleable_hrw_ga
 
     // Begin 2-phase topology transition with 5000ms grace TTL.
     let start = BootTime::from_millis(10_000);
-    let (epoch, _seq) = engine
+    let (epoch, seq) = engine
         .begin_topology_change(session_id, "gpu-l4-0", start, 5_000)
         .unwrap();
-    assert_eq!(epoch, 2);
+    assert_eq!((epoch, seq), (1, 1));
 
-    // Stale open_stub with old epoch=1 fails closed.
+    // A device on its way out takes no new holder.
     assert!(matches!(
         engine.open_stub("gpu-l4-0", 1).await,
-        Err(FabricError::StaleFence { .. })
+        Err(FabricError::InvalidState(_))
     ));
 
     // Attempting premature un-acked FD yank before grace_ttl_ms expires is blocked!
@@ -105,16 +105,18 @@ async fn spike_s9_two_phase_topology_ack_zero_unacked_yanks_and_malleable_hrw_ga
     ));
 
     // After explicit topology_ack, detach succeeds immediately inside grace_ttl_ms.
-    engine.ack_topology(session_id, "gpu-l4-0", epoch).unwrap();
+    engine
+        .ack_topology(session_id, "gpu-l4-0", epoch, seq)
+        .unwrap();
     engine
         .detach_at_boot(session_id, "gpu-l4-0", too_early)
         .unwrap();
 
     // Un-acked FD yank is ALSO permitted only after grace_ttl_ms expires on CLOCK_BOOTTIME.
-    let (epoch3, _) = engine
+    let (_, next_seq) = engine
         .begin_topology_change(session_id, "gpu-l4-0", start, 5_000)
         .unwrap();
-    assert_eq!(epoch3, 3);
+    assert_eq!(next_seq, 2);
     let past_ttl = start.saturating_add_ms(5_000);
     engine
         .detach_at_boot(session_id, "gpu-l4-0", past_ttl)
@@ -127,9 +129,9 @@ async fn spike_s9_two_phase_topology_ack_zero_unacked_yanks_and_malleable_hrw_ga
     let mut gang = HrwGangCoordinator::new([0x55u8; 16], vec![h1, h2]);
     assert_eq!(gang.epoch, 1);
     assert_eq!(gang.hot_add(h3), 2);
-    assert_eq!(gang.rank_members().len(), 3);
+    assert_eq!(gang.rank_members(gang.epoch).len(), 3);
     assert_eq!(gang.hot_remove(h2), 3);
-    assert_eq!(gang.rank_members().len(), 2);
+    assert_eq!(gang.rank_members(gang.epoch).len(), 2);
 }
 
 #[tokio::test]

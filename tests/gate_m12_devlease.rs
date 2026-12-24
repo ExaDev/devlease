@@ -493,16 +493,16 @@ async fn gate_m12_two_phase_arbiter_epoch_and_four_step_yield() {
     engine.attach_remote(session_id, &att).await.unwrap();
 
     let t0 = BootTime::from_millis(50_000);
-    let (epoch, _seq) = engine
+    let (epoch, seq) = engine
         .begin_topology_change(session_id, "gpu-gb10-0", t0, 5_000)
         .unwrap();
-    assert_eq!(epoch, 2);
+    assert_eq!((epoch, seq), (1, 1));
     assert!(matches!(
         engine.detach_at_boot(session_id, "gpu-gb10-0", t0.saturating_add_ms(500)),
         Err(FabricError::InvalidState(_))
     ));
     engine
-        .ack_topology(session_id, "gpu-gb10-0", epoch)
+        .ack_topology(session_id, "gpu-gb10-0", epoch, seq)
         .unwrap();
     engine
         .detach_at_boot(session_id, "gpu-gb10-0", t0.saturating_add_ms(500))
