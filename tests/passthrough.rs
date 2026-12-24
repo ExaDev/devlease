@@ -4,9 +4,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use async_trait::async_trait;
+use devlease::node_bound::{
+    migrate_node_bound, DevicePlaceholder, NodeBoundMigration, PlaceholderRelease,
+};
 use devlease::sysfs_udev::{DisplayMode, UdevEvent};
 use devlease::{DevleaseEngine, LocalNodeBoundHandler, RegisteredDeviceSpec};
 use fabric_schema::clock::BootTime;
+use fabric_schema::gpu::{GpuDispatchDecision, GpuDispatchPath};
 use fabric_schema::identity::HostId;
 use fabric_schema::lease::Digest32;
 use fabric_traits::{FabricError, FabricResult, NodeBoundHandler, RemoteDeviceTransport};
@@ -68,6 +72,20 @@ impl NodeBoundHandler for Recorder {
     }
 }
 
+/// Placeholder node that is there whenever it is asked for.
+struct Placeholder;
+
+#[async_trait]
+impl DevicePlaceholder for Placeholder {
+    async fn unlink(&self) -> FabricResult<()> {
+        Ok(())
+    }
+
+    async fn release(&self, _: PlaceholderRelease) -> FabricResult<()> {
+        Ok(())
+    }
+}
+
 fn spec(device_id: &str, pci_bdf: &str, vram_bytes: u64, node_bound: bool) -> RegisteredDeviceSpec {
     RegisteredDeviceSpec {
         device_id: device_id.into(),
@@ -104,6 +122,31 @@ async fn a_detached_session_loses_a_passed_through_device_once() {
         engine.detach(SESSION, DEVICE).await.unwrap();
         assert_eq!(engine.handler().hotplugs(), [ATTACH, DETACH]);
     }
+}
+
+#[tokio::test]
+async fn a_device_that_a_migration_plugged_in_is_unplugged_like_any_other() {
+    let engine = engine(false);
+    let stub = engine.open_stub(DEVICE, 1).await.unwrap();
+    let host = HostId([1; 32]);
+    let migration = NodeBoundMigration {
+        session_id: SESSION,
+        session_host: host,
+        pci_bdf: BDF.into(),
+    };
+    let decision = GpuDispatchDecision::Dispatch {
+        device_host: host,
+        path: GpuDispatchPath::NodeBoundVfioMigration,
+    };
+    migrate_node_bound(engine.handler(), &Placeholder, &migration, decision)
+        .await
+        .unwrap();
+    engine.record_migrated(SESSION, stub).unwrap();
+    assert!(!engine
+        .can_checkpoint(&BTreeSet::from([SESSION]), DEVICE)
+        .unwrap());
+    engine.detach(SESSION, DEVICE).await.unwrap();
+    assert_eq!(engine.handler().hotplugs(), [ATTACH, DETACH]);
 }
 
 #[tokio::test]

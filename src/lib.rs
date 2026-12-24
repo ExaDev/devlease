@@ -465,7 +465,34 @@ impl<H: NodeBoundHandler> DevleaseEngine<H> {
         Ok(())
     }
 
-    /// Undo [`Self::begin_attachment`], and return the attachment if there was one.
+    /// Record a device that [`node_bound::migrate_node_bound`] has plugged into the session, so that [`Self::detach_at_boot`] unplugs it. `attachment` is an open of the device.
+    ///
+    /// # Errors
+    ///
+    /// [`FabricError::StaleFence`] when `attachment` was opened under an earlier arbiter.
+    pub fn record_migrated(
+        &self,
+        session_id: [u8; 16],
+        attachment: DeviceAttachment,
+    ) -> FabricResult<()> {
+        self.arbiter
+            .lock()
+            .map_err(|_| FabricError::Transport("arbiter lock poisoned".into()))?
+            .validate_epoch(attachment.arbiter_epoch)?;
+        self.attachments
+            .lock()
+            .map_err(|_| FabricError::Transport("attachments lock poisoned".into()))?
+            .insert(
+                (session_id, attachment.device_id.clone()),
+                DeviceAttachment {
+                    node_bound: true,
+                    ..attachment
+                },
+            );
+        Ok(())
+    }
+
+    /// Undo [`Self::begin_attachment`] or [`Self::record_migrated`], and return the attachment if there was one.
     ///
     /// The attachment decides whether a device has to be unplugged. The descriptor cannot, because a rejected pointer `ioctl` marks it for later opens only.
     async fn end_attachment(
