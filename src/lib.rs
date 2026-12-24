@@ -17,6 +17,8 @@ pub mod apple_runtime;
 #[forbid(unsafe_code)]
 pub mod gpu_policy;
 #[forbid(unsafe_code)]
+pub mod gpu_sandbox;
+#[forbid(unsafe_code)]
 pub mod linux_devices;
 #[forbid(unsafe_code)]
 pub mod runtime_sock;
