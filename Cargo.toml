@@ -13,6 +13,7 @@ async-trait = "0.1"
 blake3 = "1.5"
 minicbor = { version = "=2.3.1", default-features = false, features = ["alloc", "derive"] }
 serde = { version = "1", features = ["derive"] }
+libloading = "0.9"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs", "net", "pipe"] }
