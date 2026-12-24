@@ -4,7 +4,7 @@
 //! - 2D/SW `virtio-gpu` (microVM) vs `SW`/`VKMS` DTLS/SRTP (CVM) & `waypipe`
 //! - 2-phase `arbiter_epoch` `topology_changed` -> `topology_ack` (0 un-acked FD yanks)
 //! - 4-step `resource_yield`/driver-C/R + dormant hold blocking
-//! - Fail-closed pointer-`ioctl` rejection promoting to node-bound `VFIO` evacuation
+//! - Fail-closed pointer-`ioctl` rejection, after which the next open of the device is `node-bound`
 //! - Sole GPU dispatch policy: CUDA API remoting, Metal compute RPC, `node-bound` VFIO migration, or an opt-in process sandbox in a trusted `SignedArtifactOnly` pool, and never a bare host
 //! - Live Linux PCI/sysfs/dev scanner, `seccomp_unotify` policy, netlink `KOBJECT_UEVENT`,
 //!   and VFIO / CUDA-ROCm / `virtio-gpu` descriptor builders
@@ -467,7 +467,7 @@ impl<H: NodeBoundHandler> DevleaseEngine<H> {
 
     /// Undo [`Self::begin_attachment`], and return the attachment if there was one.
     ///
-    /// The attachment decides whether a device has to be unplugged. The descriptor cannot, because it changes with a rejected pointer `ioctl`.
+    /// The attachment decides whether a device has to be unplugged. The descriptor cannot, because a rejected pointer `ioctl` marks it for later opens only.
     async fn end_attachment(
         &self,
         session_id: [u8; 16],
@@ -645,6 +645,13 @@ impl<H: NodeBoundHandler> RemoteDeviceTransport for DevleaseEngine<H> {
         self.begin_attachment(session_id, attachment.clone()).await
     }
 
+    /// Fail an `ioctl` that carries user pointers, and make later opens of the device `node_bound`.
+    ///
+    /// Sessions that have the device open keep their stubs and are given no device: passthrough takes a GPU policy decision and a move of the microVM, which an `open` can wait for and an open descriptor cannot.
+    ///
+    /// # Errors
+    ///
+    /// [`FabricError::PointerIoctlFallback`] for such an `ioctl`, and [`FabricError::NotFound`] for a device that was not registered.
     async fn reject_pointer_ioctl_to_node_bound(
         &self,
         device_id: &str,
@@ -668,42 +675,13 @@ impl<H: NodeBoundHandler> RemoteDeviceTransport for DevleaseEngine<H> {
             return Ok(());
         }
 
-        let affected_sessions: Vec<[u8; 16]> = {
-            let mut sys = self
-                .sysfs
-                .lock()
-                .map_err(|_| FabricError::Transport("sysfs lock poisoned".into()))?;
-            let desc = sys.descriptor_mut(device_id)?;
-            desc.node_bound = true;
-            drop(sys);
-
-            let att = self
-                .attachments
-                .lock()
-                .map_err(|_| FabricError::Transport("attachments lock poisoned".into()))?;
-            att.iter()
-                .filter(|((_, dev), _)| dev == device_id)
-                .map(|((sess, _), _)| *sess)
-                .collect()
-        };
-
-        let pci_bdf = {
-            let sys = self
-                .sysfs
-                .lock()
-                .map_err(|_| FabricError::Transport("sysfs lock poisoned".into()))?;
-            sys.descriptor(device_id)?.pci_bdf.clone()
-        };
-
-        self.handler
-            .emit_resource_yield(device_id, "pointer-ioctl-vfio-fallback")
-            .await?;
-        for sess in affected_sessions {
-            self.handler.vfio_hotplug(sess, &pci_bdf, true).await?;
-        }
-
+        self.sysfs
+            .lock()
+            .map_err(|_| FabricError::Transport("sysfs lock poisoned".into()))?
+            .descriptor_mut(device_id)?
+            .node_bound = true;
         Err(FabricError::PointerIoctlFallback(format!(
-            "device '{device_id}' ioctl 0x{ioctl_nr:x} carries embedded user pointers; migrated node-bound"
+            "device '{device_id}' ioctl 0x{ioctl_nr:x} carries embedded user pointers; the next open of the device is node-bound"
         )))
     }
 

@@ -168,6 +168,27 @@ async fn a_yield_gives_back_only_what_it_took() {
 }
 
 #[tokio::test]
+async fn a_rejected_pointer_ioctl_changes_only_the_next_open() {
+    let engine = engine(false);
+    let stub = engine.open_stub(DEVICE, 1).await.unwrap();
+    assert!(!stub.node_bound);
+    engine.attach_remote(SESSION, &stub).await.unwrap();
+
+    assert!(matches!(
+        engine
+            .reject_pointer_ioctl_to_node_bound(DEVICE, POINTER_IOCTL)
+            .await,
+        Err(FabricError::PointerIoctlFallback(_))
+    ));
+    assert!(engine.handler().calls.lock().unwrap().is_empty());
+    // The session holds a stub and no device, so there is nothing to take away.
+    engine.detach(SESSION, DEVICE).await.unwrap();
+    assert!(engine.handler().calls.lock().unwrap().is_empty());
+
+    assert!(engine.open_stub(DEVICE, 1).await.unwrap().node_bound);
+}
+
+#[tokio::test]
 async fn a_session_stays_held_while_it_has_another_device() {
     let engine = DevleaseEngine::new(LocalNodeBoundHandler::default());
     for (device_id, bdf) in [("gpu-0", "0000:01:00.0"), ("gpu-1", "0000:02:00.0")] {
