@@ -97,7 +97,7 @@ fn attach() -> Step {
 }
 
 #[tokio::test]
-async fn the_microvm_moves_before_the_device_is_attached_and_openers_wake_last() {
+async fn the_placeholder_stays_while_the_microvm_moves_and_openers_wake_last() {
     let recorder = Recorder::default();
     let host = migrate_node_bound(&recorder, &recorder, &migration(ORIGIN), NODE_BOUND)
         .await
@@ -106,8 +106,8 @@ async fn the_microvm_moves_before_the_device_is_attached_and_openers_wake_last()
     assert_eq!(
         recorder.steps(),
         [
-            Step::Unlink,
             Step::Evacuate(DEVICE_HOST),
+            Step::Unlink,
             attach(),
             Step::Release(PlaceholderRelease::Retry)
         ]
@@ -132,7 +132,7 @@ async fn a_microvm_on_the_devices_host_does_not_move() {
 
 #[tokio::test]
 async fn a_failed_step_stops_the_flow_and_fails_the_blocked_openers() {
-    let flow = [Step::Unlink, Step::Evacuate(DEVICE_HOST), attach()];
+    let flow = [Step::Evacuate(DEVICE_HOST), Step::Unlink, attach()];
     for (index, failing) in flow.iter().enumerate() {
         let recorder = Recorder {
             failing: Some(failing.clone()),
