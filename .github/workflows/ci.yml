@@ -80,6 +80,8 @@ jobs:
           cp linux/drivers/base/devtmpfs_placeholder.c module/
           echo 'obj-m := devtmpfs_placeholder.o' > module/Kbuild
           make -C "/lib/modules/$(uname -r)/build" M="$PWD/module" modules
+          # The last step reads the log from here on, without the kernel's own boot messages.
+          sudo dmesg --clear
           sudo insmod module/devtmpfs_placeholder.ko
         working-directory: ${{ runner.temp }}
       - name: Open placeholder nodes on the kernel of the runner
