@@ -16,7 +16,7 @@ use fabric_schema::runtime::{
 };
 use fabric_traits::{
     CheckpointHandle, ExecutionRuntime, FabricError, FabricResult, PreemptReason, RuntimeClaimSpec,
-    RuntimeHandle,
+    RuntimeHandle, RuntimeInstanceStatus,
 };
 use serde::{Deserialize, Serialize};
 
@@ -584,6 +584,22 @@ impl ExecutionRuntime for AppleAcceleratorRuntime {
             .ok_or_else(|| FabricError::NotFound("apple accelerator claim not found".into()))?;
         *entry = (vcpus, memory_bytes);
         Ok(())
+    }
+
+    async fn instance_status(&self, handle: &RuntimeHandle) -> FabricResult<RuntimeInstanceStatus> {
+        let claims = self
+            .claims
+            .lock()
+            .map_err(|_| FabricError::Transport("apple claims lock poisoned".into()))?;
+        let (active_vcpus, memory_bytes) = claims
+            .get(&handle.session_id)
+            .copied()
+            .ok_or_else(|| FabricError::NotFound("apple accelerator claim not found".into()))?;
+        Ok(RuntimeInstanceStatus {
+            session_id: handle.session_id,
+            active_vcpus,
+            memory_bytes,
+        })
     }
 
     async fn checkpoint(&self, handle: &RuntimeHandle) -> FabricResult<CheckpointHandle> {
