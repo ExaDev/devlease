@@ -1,7 +1,7 @@
 //! Synthetic `/sys` descriptor synthesis, `udev` `Add`/`Remove`/`Rename` event queue,
 //! rename-safe `/dev/*` device stub tracking, and 2D/SW vs CVM `SW`/`VKMS` display policy.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use fabric_schema::resources::DeviceMetrics;
 use fabric_traits::{FabricError, FabricResult};
@@ -93,18 +93,21 @@ pub enum UdevEvent {
     },
 }
 
-/// Registry holding synthetic `/sys` trees, rename-safe stubs, and `udev` event history.
+/// How many events a [`SysfsUdevRegistry`] keeps. The oldest one makes way for a new one, as in the receive buffer of a `udev` listener that does not read.
+pub const EVENT_HISTORY: usize = 1024;
+
+/// Registry holding synthetic `/sys` trees, rename-safe stubs, and the last [`EVENT_HISTORY`] `udev` events.
 #[derive(Debug, Default)]
 pub struct SysfsUdevRegistry {
     descriptors: BTreeMap<String, SysfsDescriptor>,
     stubs: BTreeMap<[u8; 16], DevStubHandle>,
     alias_to_logical_id: BTreeMap<String, [u8; 16]>,
-    events: Vec<UdevEvent>,
+    events: VecDeque<UdevEvent>,
 }
 
 impl SysfsUdevRegistry {
     pub fn register(&mut self, desc: SysfsDescriptor, topology_seq: u64) {
-        self.events.push(UdevEvent::Add {
+        self.push_event(UdevEvent::Add {
             device_id: desc.device_id.clone(),
             dev_node: desc.dev_node_path.clone(),
             sys_path: desc.sys_path.clone(),
@@ -190,7 +193,7 @@ impl SysfsUdevRegistry {
         self.alias_to_logical_id.remove(&old_alias);
         self.alias_to_logical_id
             .insert(new_alias.to_string(), logical_id);
-        self.events.push(UdevEvent::Rename {
+        self.push_event(UdevEvent::Rename {
             device_id,
             old_alias,
             new_alias: new_alias.to_string(),
@@ -205,16 +208,36 @@ impl SysfsUdevRegistry {
             .ok_or_else(|| FabricError::NotFound("stub handle not found".into()))
     }
 
+    /// Forget every stub that `keep` does not pick.
+    pub fn retain_stubs(&mut self, keep: impl Fn(&DevStubHandle) -> bool) {
+        self.stubs.retain(|_, stub| keep(stub));
+        let stubs = &self.stubs;
+        self.alias_to_logical_id
+            .retain(|_, logical_id| stubs.contains_key(logical_id));
+    }
+
+    /// Whether a stub of `device_id` from `arbiter_epoch` is open.
+    #[must_use]
+    pub fn has_stub(&self, device_id: &str, arbiter_epoch: u64) -> bool {
+        self.stubs
+            .values()
+            .any(|stub| stub.device_id == device_id && stub.arbiter_epoch == arbiter_epoch)
+    }
+
     pub fn push_event(&mut self, event: UdevEvent) {
-        self.events.push(event);
+        if self.events.len() == EVENT_HISTORY {
+            self.events.pop_front();
+        }
+        self.events.push_back(event);
     }
 
     pub fn drain_events(&mut self) -> Vec<UdevEvent> {
-        std::mem::take(&mut self.events)
+        std::mem::take(&mut self.events).into()
     }
 
-    pub fn events(&self) -> &[UdevEvent] {
-        &self.events
+    /// The last [`EVENT_HISTORY`] events, oldest first.
+    pub fn events(&self) -> impl Iterator<Item = &UdevEvent> {
+        self.events.iter()
     }
 
     /// Enforce safe virtual display policy (strictly disabling 3D command-stream forwarding).

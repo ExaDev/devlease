@@ -332,7 +332,53 @@ impl<H: NodeBoundHandler> DevleaseEngine<H> {
         for tr in &reissued {
             self.push_topology_changed(tr)?;
         }
+        self.forget_stale_stubs()?;
         Ok(reissued)
+    }
+
+    /// Forget the stubs of earlier arbiters whose device no session has any more. Nobody can attach a session with one of those.
+    fn forget_stale_stubs(&self) -> FabricResult<()> {
+        let current_epoch = self
+            .arbiter
+            .lock()
+            .map_err(|_| FabricError::Transport("arbiter lock poisoned".into()))?
+            .current_epoch();
+        let attached: BTreeSet<(String, u64)> = self
+            .attachments
+            .lock()
+            .map_err(|_| FabricError::Transport("attachments lock poisoned".into()))?
+            .values()
+            .map(|attachment| (attachment.device_id.clone(), attachment.arbiter_epoch))
+            .collect();
+        self.sysfs
+            .lock()
+            .map_err(|_| FabricError::Transport("sysfs lock poisoned".into()))?
+            .retain_stubs(|stub| {
+                stub.arbiter_epoch >= current_epoch
+                    || attached.contains(&(stub.device_id.clone(), stub.arbiter_epoch))
+            });
+        Ok(())
+    }
+
+    /// Record that the session has the device. A later arbiter that took over since the device was opened may have dropped its stub, which is then opened again.
+    fn record_attachment(
+        &self,
+        session_id: [u8; 16],
+        attachment: DeviceAttachment,
+    ) -> FabricResult<()> {
+        let (device_id, arbiter_epoch) = (attachment.device_id.clone(), attachment.arbiter_epoch);
+        self.attachments
+            .lock()
+            .map_err(|_| FabricError::Transport("attachments lock poisoned".into()))?
+            .insert((session_id, device_id.clone()), attachment);
+        let mut sys = self
+            .sysfs
+            .lock()
+            .map_err(|_| FabricError::Transport("sysfs lock poisoned".into()))?;
+        if !sys.has_stub(&device_id, arbiter_epoch) {
+            sys.open_stub(&device_id, arbiter_epoch)?;
+        }
+        Ok(())
     }
 
     fn push_topology_changed(&self, tr: &TopologyTransition) -> FabricResult<()> {
@@ -470,11 +516,7 @@ impl<H: NodeBoundHandler> DevleaseEngine<H> {
                 .vfio_hotplug(session_id, &pci_bdf, true)
                 .await?;
         }
-        self.attachments
-            .lock()
-            .map_err(|_| FabricError::Transport("attachments lock poisoned".into()))?
-            .insert((session_id, attachment.device_id.clone()), attachment);
-        Ok(())
+        self.record_attachment(session_id, attachment)
     }
 
     /// Record a device that [`node_bound::migrate_node_bound`] has plugged into the session, so that [`Self::detach_at_boot`] unplugs it. `attachment` is an open of the device.
@@ -491,17 +533,13 @@ impl<H: NodeBoundHandler> DevleaseEngine<H> {
             .lock()
             .map_err(|_| FabricError::Transport("arbiter lock poisoned".into()))?
             .validate_epoch(attachment.arbiter_epoch)?;
-        self.attachments
-            .lock()
-            .map_err(|_| FabricError::Transport("attachments lock poisoned".into()))?
-            .insert(
-                (session_id, attachment.device_id.clone()),
-                DeviceAttachment {
-                    node_bound: true,
-                    ..attachment
-                },
-            );
-        Ok(())
+        self.record_attachment(
+            session_id,
+            DeviceAttachment {
+                node_bound: true,
+                ..attachment
+            },
+        )
     }
 
     /// Undo [`Self::begin_attachment`] or [`Self::record_migrated`], and return the attachment if there was one.
@@ -540,6 +578,7 @@ impl<H: NodeBoundHandler> DevleaseEngine<H> {
             .check_revocable(session_id, device_id, now_boot)?;
         // The removal ends only after the device is gone, because its end lets other sessions open the device.
         self.end_attachment(session_id, device_id).await?;
+        self.forget_stale_stubs()?;
         let topo_seq = {
             let mut arbiter = self
                 .arbiter
@@ -609,12 +648,13 @@ impl<H: NodeBoundHandler> DevleaseEngine<H> {
         sys.resolve_by_id(logical_id).cloned()
     }
 
+    /// The last [`sysfs_udev::EVENT_HISTORY`] events, oldest first.
     pub fn udev_events(&self) -> FabricResult<Vec<UdevEvent>> {
         let sys = self
             .sysfs
             .lock()
             .map_err(|_| FabricError::Transport("sysfs lock poisoned".into()))?;
-        Ok(sys.events().to_vec())
+        Ok(sys.events().cloned().collect())
     }
 }
 
